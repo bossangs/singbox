@@ -13,7 +13,7 @@ set -Eeuo pipefail
 umask 077
 trap 'echo "脚本异常退出（第 ${LINENO} 行：${BASH_COMMAND}，退出码 $?）" >&2' ERR
 
-SCRIPT_VERSION="2026.12.03.03"
+SCRIPT_VERSION="2026.12.03.04"
 MARK="# @bossangs-singbox-manager"
 XRAY_MARK="# @bossangs-singbox-xray"
 XRAY_USER="singbox-xray"
@@ -3733,6 +3733,9 @@ cmd_fp() {
     "VLESS + Reality"|AnyTLS) ;;
     *Argo*)
       echo "$tag 是 Argo 节点：TLS 由 Cloudflare 边缘提供，本机入站是明文 WebSocket，不使用 uTLS 指纹，无需设置。"
+      return 0 ;;
+    "VLESS + TLS")
+      echo "$tag 是 VLESS + TLS（菜单 35）：分享链接默认不带 uTLS 指纹，客户端会用自己的默认指纹；如要指定，请在该节点的客户端出站里加 utls.fingerprint。"
       return 0 ;;
     *) echo "$tag 是 ${proto}：Hysteria2、TUIC 走 QUIC，Shadowsocks 没有 TLS，Trojan 默认不使用 uTLS 指纹，都无需设置。"; return 0 ;;
   esac
