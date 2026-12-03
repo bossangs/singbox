@@ -2,7 +2,7 @@
 
 一个 sing-box 多协议节点管理脚本，支持 **Debian / Ubuntu、AlmaLinux/RHEL 兼容发行版（systemd）** 和 **Alpine Linux（OpenRC）**：一键安装 sing-box 内核，通过交互菜单添加、查看、删除节点，自动识别服务器公网 IP 并生成客户端分享链接，还可以把一台 VPS 设置成**中转**（流量转到落地服务器）或做**端口转发**。安装后输入 `sb` 就能打开管理菜单。
 
-除了交互菜单，同样的流程也能用 `sb add <协议> [--选项]` 一条命令跑完（不用回答任何问题），适合批量部署。节点类型包括 VLESS Reality、VMess、Hysteria2、TUIC、AnyTLS、Shadowsocks、Trojan 和 Argo（Cloudflare Tunnel）；Reality 的 SNI 可以按 VPS 出口地区、分类或自定义列表扫描，并从本机逐台验证 TLS 1.3 / X25519 / 证书 / HTTP/2；TLS 协议支持每个节点独立自签证书；所有节点都能当落地或中转入口；还可以把节点链接推送到 Telegram，并用 Telegram 机器人远程管理。
+除了交互菜单，同样的流程也能用 `sb add <协议> [--选项]` 一条命令跑完（不用回答任何问题），适合批量部署。节点类型包括 VLESS Reality、VLESS + TLS（标准 TCP + TLS，不带 Vision，可开多路复用）、VMess、Hysteria2、TUIC、AnyTLS、Shadowsocks、Trojan 和 Argo（Cloudflare Tunnel）；Reality 的 SNI 可以按 VPS 出口地区、分类或自定义列表扫描，并从本机逐台验证 TLS 1.3 / X25519 / 证书 / HTTP/2；TLS 协议支持每个节点独立自签证书；所有节点都能当落地或中转入口；还可以把节点链接推送到 Telegram，并用 Telegram 机器人远程管理。
 
 > 下面所有代码块里的命令都可以整行复制直接运行，不需要去掉任何序号或提示符。请先切换到 root：
 
@@ -73,12 +73,13 @@ sb
 | 20 / 菜单 1 选项 7 | 本机 VLESS + TLS 入站（Xray） | TCP | 8443 | 必须填写解析到本服务器的域名；连接地址、TLS/SNI 和证书都使用该域名 |
 | 26 / 菜单 1 选项 8 | VMess AEAD | TCP | 10086 | 标准 VMess `vmess://` 分享链接；`alterId=0`，不启用 TLS，连接到本机公网地址 |
 | 27 / 菜单 1 选项 9 | Trojan | TCP | 20443 | TLS + 密码；每个节点独立自签证书（也可以用已有证书），自签时分享链接自动带 `allowInsecure=1` |
+| 35 / 菜单 1 选项 11 | VLESS + TLS（sing-box，不带 Vision） | TCP | 443 | 标准 `type: "vless"` + TLS，**不带** `flow`，因此支持 sing-box 多路复用（`--mux` / `sb mux on`）；每个节点独立自签证书或使用已有证书；与菜单 20 的 Xray VLESS + TLS 是两套不同实现 |
 | 28 / 菜单 1 选项 10 | Argo（Cloudflare Tunnel） | WebSocket（本机只监听 `127.0.0.1`） | 18080 | 安装 `cloudflared`，本机建 VMess 或 VLESS WebSocket 入站，再由 Cloudflare 隧道对外；支持快速隧道（`trycloudflare.com`）和命名隧道（Token + 自己的域名） |
 
-> 菜单 **29** 是 Reality SNI 扫描，菜单 **30 / 31** 是 Telegram 机器人管理与链接推送，详见后面对应章节。
+> 菜单 **29** 是 Reality SNI 扫描，菜单 **30 / 31** 是 Telegram 机器人管理与链接推送，菜单 **34** 是多路复用开关，菜单 **35** 是 VLESS + TLS（可开多路复用），详见后面对应章节。
 
 UUID、密码、密钥等凭据全部在添加节点时随机生成，脚本里没有写死任何密码。
-菜单 **1** 的单个入站选择器可选上面 9 种本机入站协议（含 Trojan 和 Argo），也可选 Xray VLESS + TLS；菜单 **2–6**、**20**、**26–28** 是对应协议的快捷添加项。VMess 使用标准 AEAD（`alterId=0`）和 TCP 直连，不启用 TLS。
+菜单 **1** 的单个入站选择器可选上面 10 种本机入站协议（含 Trojan、Argo 和 VLESS + TLS），也可选 Xray VLESS + TLS；菜单 **2–6**、**20**、**26–28**、**35** 是对应协议的快捷添加项。VMess 使用标准 AEAD（`alterId=0`）和 TCP 直连，不启用 TLS。
 Telegram 内置代理支持 SOCKS5 和 MTProto；本脚本只通过 sing-box 提供兼容的 SOCKS5，不会把它称作 MTProto。
 
 ## 管理菜单
@@ -120,10 +121,11 @@ Telegram: https://t.me/tuiji_channel
 32) 修改 Reality 节点 SNI（握手域名）
 33) 修改节点名称（自定义别名）
 34) 多路复用（Multiplex）/ TCP Fast Open 开关（VMess、VLESS 无 Vision、Trojan、Shadowsocks）
+35) 添加 VLESS + TLS（标准 TCP + TLS，不带 Vision；支持多路复用；非 Xray）
 0) 退出
 ```
 
-菜单 **1** 会先让你选择要添加的本机入站协议；直接回车默认创建 VLESS + Reality + Vision，也可选择 Hysteria2、TUIC、AnyTLS、Shadowsocks、Telegram SOCKS5、VLESS + TLS、VMess AEAD、Trojan 或 Argo。菜单 **2–6**、**20**、**26–28** 仍可直接添加对应协议。原有菜单项和编号保持不变，新增项一律顺延放在最后（32–34）。VMess 以 TCP 直连本机公网地址，使用 `alterId=0`，并生成标准 `vmess://` 链接。VLESS + Reality 入站的服务器地址自动识别或按需填写，UUID、Reality 密钥和 short ID 在本机生成，SNI 与客户端指纹可配置。示例链接里的 `packetEncoding=xudp` 是客户端 VLESS 出站设置，不是服务端入站字段；sing-box 客户端默认使用 xudp，因此本机入站不需要单独配置它。
+菜单 **1** 会先让你选择要添加的本机入站协议；直接回车默认创建 VLESS + Reality + Vision，也可选择 Hysteria2、TUIC、AnyTLS、Shadowsocks、Telegram SOCKS5、VLESS + TLS（Xray）、VMess AEAD、Trojan、Argo 或 VLESS + TLS（sing-box，支持多路复用）。菜单 **2–6**、**20**、**26–28**、**35** 仍可直接添加对应协议。原有菜单项和编号保持不变，新增项一律顺延放在最后（32–35）。VMess 以 TCP 直连本机公网地址，使用 `alterId=0`，并生成标准 `vmess://` 链接。VLESS + Reality 入站的服务器地址自动识别或按需填写，UUID、Reality 密钥和 short ID 在本机生成，SNI 与客户端指纹可配置。示例链接里的 `packetEncoding=xudp` 是客户端 VLESS 出站设置，不是服务端入站字段；sing-box 客户端默认使用 xudp，因此本机入站不需要单独配置它。
 
 ### sing-box 入站 / 出站累计流量
 
@@ -131,7 +133,7 @@ Telegram: https://t.me/tuiji_channel
 
 ### 添加节点的流程
 
-- 在菜单 **1** 中选择入站协议（1–6 和 8 为 sing-box 协议，7 为 Xray VLESS + TLS），并设置端口；脚本会检查端口是否已被占用。VMess 使用 TCP、`alterId=0`，默认端口为 `10086`；Telegram SOCKS5 名称会自动从本地 sing-box 入站 tag 生成；没有合适 tag 时回退到服务器地址/主机名，并可选自定义名称（直接回车使用自动名称）。其他协议仍按提示输入名称。
+- 在菜单 **1** 中选择入站协议（1–6、8、9、11 为 sing-box 协议，7 为 Xray VLESS + TLS），并设置端口；脚本会检查端口是否已被占用。VMess 使用 TCP、`alterId=0`，默认端口为 `10086`；VLESS + TLS（sing-box）默认端口 `443`，可用 `--mux` 直接开多路复用；Telegram SOCKS5 名称会自动从本地 sing-box 入站 tag 生成；没有合适 tag 时回退到服务器地址/主机名，并可选自定义名称（直接回车使用自动名称）。其他协议仍按提示输入名称。
 - 第一次添加节点时，脚本会**自动识别服务器公网 IP**（依次尝试多个 IPv4 查询服务，失败再试 IPv6，最后看本机网卡），并显示为默认值：直接回车就用这个 IP，也可以输入你的域名。地址会保存下来，之后不再询问。
 - 本机 Xray VLESS + TLS 入站必须输入有效域名；生成的客户端连接地址、TLS/SNI 和证书都会使用它。请先把域名解析到这台服务器。
 - Reality 和 AnyTLS 会让你选择客户端 TLS 指纹，可以选多个或 `all`，直接回车就是 `chrome`（见下文“TLS 指纹”）。
@@ -493,7 +495,7 @@ sb tg disable     # 停止并移除服务文件与开机自启
 | `/status` | sing-box 版本、服务状态、监听端口 |
 | `/list` | 节点列表 |
 | `/links [名称]`、`/push [名称]` | 全部（或指定节点）的分享链接 |
-| `/add <协议> [--选项]` | 新建节点，例如 `/add trojan --port 2087`、`/add reality --sni auto`、`/add hy2` |
+| `/add <协议> [--选项]` | 新建节点，例如 `/add trojan --port 2087`、`/add reality --sni auto`、`/add hy2`、`/add vless-tls --mux`（新协议在机器人里叫 `vless-tls`，`/add vless` 仍然是 Reality） |
 | `/del 名称` | 删除节点 |
 | `/scan [JP\|dev]` | Reality SNI 扫描（地区代码或分类） |
 | `/argo list`、`/argo url 名称` | Argo 隧道节点 |
@@ -514,8 +516,9 @@ sb tg disable     # 停止并移除服务文件与开机自启
 | `sb5` | 直接添加 Shadowsocks 节点；也可运行 `sb 5`、`sb ss` 或 `sb add-ss` |
 | `sb tg` | 添加 Telegram SOCKS5 节点（不支持 MTProto，保持原来的用法） |
 | `sb vmess` / `sb add-vmess` | 添加 VMess AEAD/TCP 直连节点（默认端口 `10086`） |
+| `sb vless` / `sb add-vless` | 添加 VLESS + TLS（TCP，不带 Vision，可开多路复用）节点（默认端口 `443`） |
 | `sb trojan` / `sb add-trojan` | 添加 Trojan 节点（TLS + 密码，默认端口 `20443`） |
-| `sb add <协议> [--选项] -y` | 非交互添加节点：`reality`、`hy2`、`tuic`、`anytls`、`trojan`、`ss`、`vmess`、`argo`、`tg`、`xray`；`--sni auto` 会先扫描再选最快的 SNI |
+| `sb add <协议> [--选项] -y` | 非交互添加节点：`reality`、`vless`、`hy2`、`tuic`、`anytls`、`trojan`、`ss`、`vmess`、`argo`、`tg`、`xray`；`--sni auto` 会先扫描再选最快的 SNI |
 | `sb argo add` | 添加 Argo（Cloudflare Tunnel）节点，`--quick` 快速隧道或 `--token` 命名隧道 |
 | `sb argo list` / `url 名称` | 列出 Argo 节点，或快速隧道换域名后刷新分享链接 |
 | `sb argo log` / `remove 名称` | 查看 cloudflared 日志，或删除 Argo 节点及其服务 |
@@ -586,7 +589,7 @@ sb tg disable     # 停止并移除服务文件与开机自启
 | 协议 | 支持情况 |
 | --- | --- |
 | VMess、Trojan、Shadowsocks | 支持，推荐开启 |
-| VLESS（不带 `xtls-rprx-vision`） | 支持；本脚本的 VLESS 节点默认带 Vision |
+| VLESS（不带 `xtls-rprx-vision`） | 支持。菜单 **35** 的 VLESS + TLS 节点不带 Vision，可直接开 mux；菜单 1 的 Reality 节点带 Vision，不在适用列表中 |
 | VLESS + Reality + Vision | **不可加**：Vision 与 mux 互斥 |
 | Hysteria2 / TUIC | **不需要**：QUIC 协议本身已多路复用 |
 | AnyTLS | **不需要**：协议自带多路复用与 padding |
@@ -604,6 +607,16 @@ sb tg disable     # 停止并移除服务文件与开机自启
 - 添加节点时也可用 `--mux`（或 `--mux-padding`）一次性给新节点开启：`sb add trojan --mux -y`。
 
 改完配置脚本会重新校验并重启 sing-box；`sb mux status` 可随时核对每个节点的 mux / padding / TCP Fast Open 状态。
+
+## VLESS + TLS（sing-box，支持多路复用）
+
+管理菜单选 **35**，或运行 `sb add vless` / `sb vless`。它创建的是标准 sing-box `type: "vless"` 入站：TCP + TLS，`users[].uuid` 里 **没有** `flow`，也就是不带 `xtls-rprx-vision`。正因为不带 Vision，这个节点可以开 sing-box 多路复用，与菜单 1 / `sb add reality` 的 Reality + Vision 节点互补：
+
+- 入站字段：`tcp_fast_open: true`、`users: [{uuid}]`、`tls: {enabled: true, certificate_path, key_path}`，默认每个节点一份独立自签证书（也可用 `--cert` / `--key` 指已有证书）。
+- 添加时可以顺手开 mux：`sb add vless -y --tag vless-1 --port 443 --mux`（加 `--mux-padding` 则同时开 padding）。不加时也能之后用 `sb mux on vless-1` 或 `sb mux on all` 开。
+- 分享链接是标准 VLESS URI：`vless://<uuid>@<服务器>:<端口>?encryption=none&security=tls&sni=<域名>&type=tcp#<节点名>`；自签证书时多一个 `allowInsecure=1`，兼容 NekoBox / v2rayNG 等常见客户端。它也会出现在 `sb links`、Telegram 推送，以及按客户端分组的 Base64 内容里（v2rayNG 与 NekoBox / sing-box 两组）。
+- 客户端要开 mux 时用 `sb mux client <节点名>` 拿 sing-box 出站 JSON；Xray / v2rayNG 请关掉客户端自己的 mux（与 sing-box mux 不兼容）。
+- 它与菜单 **20** 的 Xray VLESS + TLS 不同：菜单 20 走独立 Xray sidecar（默认 XHTTP）并使用证书 `pcs` pin，菜单 35 走本机 sing-box，`sb mux` 直接可用。
 
 ## 管理器占用空间统计
 
@@ -733,7 +746,7 @@ systemctl disable --now caddy
 
 脚本**不会**自动修改防火墙，你需要只放行实际使用的端口：
 
-- Reality / VMess / AnyTLS / Shadowsocks / Telegram SOCKS5 / Trojan / Xray VLESS + TLS：TCP
+- Reality / VLESS + TLS（菜单 35）/ VMess / AnyTLS / Shadowsocks / Telegram SOCKS5 / Trojan / Xray VLESS + TLS：TCP
 - Hysteria2 / TUIC：UDP
 - 端口转发：按添加时选择的 `tcp` / `udp` / `both` 放行
 - Argo：本机 WebSocket 入站只监听 `127.0.0.1`，不用对外放行；只要本机可出站访问 Cloudflare

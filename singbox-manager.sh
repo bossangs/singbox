@@ -13,7 +13,7 @@ set -Eeuo pipefail
 umask 077
 trap 'echo "脚本异常退出（第 ${LINENO} 行：${BASH_COMMAND}，退出码 $?）" >&2' ERR
 
-SCRIPT_VERSION="2026.12.03.02"
+SCRIPT_VERSION="2026.12.03.03"
 MARK="# @bossangs-singbox-manager"
 XRAY_MARK="# @bossangs-singbox-xray"
 XRAY_USER="singbox-xray"
@@ -1623,6 +1623,12 @@ ask_tag() {
 }
 
 # ---------- 分享链接 ----------
+# 凭据里的 insecure 字段：0 / false 表示使用受信任证书（链接不带 insecure），其余按自签处理
+cred_insecure() {
+  local v
+  v="$(jq -r 'if .insecure == false or .insecure == 0 then "0" else "1" end' "$1" 2>/dev/null || echo 1)"
+  printf '%s' "${v:-1}"
+}
 print_link() {
   # 根据节点凭据文件生成分享链接（服务器地址取文件里的 server 字段）
   local f="$1" proto h userinfo encoded_server encoded_user encoded_pass port https_link tg_link mux_tag
@@ -1645,6 +1651,15 @@ print_link() {
       fi
       jq -r --arg h "$h" '(.fps // [.fp // "chrome"]) as $fps | $fps[] as $fp
         | "vless://\(.uuid)@\($h):\(.port)?encryption=none&security=reality&sni=\(.sni)&fp=\($fp)&pbk=\(.public_key)&sid=\(.short_id)&type=tcp&flow=xtls-rprx-vision#\(.tag|@uri)\(if ($fps | length) > 1 then "-" + $fp else "" end)"' "$f" ;;
+    "VLESS + TLS")
+      # 本机 sing-box 的 VLESS + TLS（不带 Vision，可开 multiplex）
+      if [[ "$(cred_insecure "$f")" == 0 ]]; then
+        echo "分享链接（VLESS over TLS，TCP；使用受信任证书）："
+        jq -r --arg h "$h" '"vless://\(.uuid)@\($h):\(.port)?encryption=none&security=tls&sni=\(.sni)&type=tcp#\(.tag|@uri)"' "$f"
+      else
+        echo "分享链接（VLESS over TLS，TCP；自签证书，客户端需允许不安全证书）："
+        jq -r --arg h "$h" '"vless://\(.uuid)@\($h):\(.port)?encryption=none&security=tls&sni=\(.sni)&type=tcp&allowInsecure=1#\(.tag|@uri)"' "$f"
+      fi ;;
     "VLESS + TLS (Xray)")
       local uuid qname qhost qpath qservice qfp typ
       uuid="$(urlencode "$(jq -r '.uuid' "$f")")"
@@ -1667,7 +1682,7 @@ print_link() {
       echo "提示：pcs 是证书 SHA-256 pin（不是跳过验证）；客户端需支持 Xray 分享链接提案中的 pcs 参数。"
       ;;
     Hysteria2)
-      if [[ "$(jq -r 'if .insecure == false then "0" else "1" end' "$f")" == 0 ]]; then
+      if [[ "$(cred_insecure "$f")" == 0 ]]; then
         echo "分享链接（使用受信任证书）："
         jq -r --arg h "$h" '"hysteria2://\(.password|@uri)@\($h):\(.port)/?sni=\(.sni)#\(.tag|@uri)"' "$f"
       else
@@ -1675,7 +1690,7 @@ print_link() {
         jq -r --arg h "$h" '"hysteria2://\(.password|@uri)@\($h):\(.port)/?insecure=1&sni=\(.sni)#\(.tag|@uri)"' "$f"
       fi ;;
     TUIC)
-      if [[ "$(jq -r 'if .insecure == false then "0" else "1" end' "$f")" == 0 ]]; then
+      if [[ "$(cred_insecure "$f")" == 0 ]]; then
         echo "分享链接（使用受信任证书）："
         jq -r --arg h "$h" '"tuic://\(.uuid):\(.password|@uri)@\($h):\(.port)?congestion_control=bbr&alpn=h3&sni=\(.sni)#\(.tag|@uri)"' "$f"
       else
@@ -1683,7 +1698,7 @@ print_link() {
         jq -r --arg h "$h" '"tuic://\(.uuid):\(.password|@uri)@\($h):\(.port)?congestion_control=bbr&alpn=h3&allow_insecure=1&sni=\(.sni)#\(.tag|@uri)"' "$f"
       fi ;;
     AnyTLS)
-      if [[ "$(jq -r 'if .insecure == false then "0" else "1" end' "$f")" == 0 ]]; then
+      if [[ "$(cred_insecure "$f")" == 0 ]]; then
         echo "分享链接（使用受信任证书；不同客户端 URI 参数可能不同，请核对客户端文档）："
         jq -r --arg h "$h" '(.fps // (if .fp then [.fp] else [""] end)) as $fps | $fps[] as $fp
           | "anytls://\(.password|@uri)@\($h):\(.port)/?sni=\(.sni)\(if $fp != "" then "&fp=" + $fp else "" end)#\(.tag|@uri)\(if ($fps | length) > 1 then "-" + $fp else "" end)"' "$f"
@@ -1693,7 +1708,7 @@ print_link() {
           | "anytls://\(.password|@uri)@\($h):\(.port)/?insecure=1&sni=\(.sni)\(if $fp != "" then "&fp=" + $fp else "" end)#\(.tag|@uri)\(if ($fps | length) > 1 then "-" + $fp else "" end)"' "$f"
       fi ;;
     Trojan)
-      if [[ "$(jq -r 'if .insecure == false then "0" else "1" end' "$f")" == 0 ]]; then
+      if [[ "$(cred_insecure "$f")" == 0 ]]; then
         echo "分享链接（Trojan over TLS，使用受信任证书）："
         jq -r --arg h "$h" '"trojan://\(.password|@uri)@\($h):\(.port)?security=tls&sni=\(.sni)&type=tcp#\(.tag|@uri)"' "$f"
       else
@@ -1752,8 +1767,8 @@ print_client_payload() {
   for f in "$@"; do
     proto="$(jq -r '.protocol // empty' "$f")"
     case "$client:$proto" in
-      "v2rayNG:VLESS + Reality"|"v2rayNG:VMess"|"v2rayNG:Shadowsocks"|"v2rayNG:Trojan"|"v2rayNG:VMess + WS (Argo)"|"v2rayNG:VLESS + WS (Argo)") ;;
-      "NekoBox/sing-box:VLESS + Reality"|"NekoBox/sing-box:VMess"|"NekoBox/sing-box:Hysteria2"|"NekoBox/sing-box:TUIC"|"NekoBox/sing-box:AnyTLS"|"NekoBox/sing-box:Shadowsocks"|"NekoBox/sing-box:Trojan"|"NekoBox/sing-box:VMess + WS (Argo)"|"NekoBox/sing-box:VLESS + WS (Argo)") ;;
+      "v2rayNG:VLESS + Reality"|"v2rayNG:VLESS + TLS"|"v2rayNG:VMess"|"v2rayNG:Shadowsocks"|"v2rayNG:Trojan"|"v2rayNG:VMess + WS (Argo)"|"v2rayNG:VLESS + WS (Argo)") ;;
+      "NekoBox/sing-box:VLESS + Reality"|"NekoBox/sing-box:VLESS + TLS"|"NekoBox/sing-box:VMess"|"NekoBox/sing-box:Hysteria2"|"NekoBox/sing-box:TUIC"|"NekoBox/sing-box:AnyTLS"|"NekoBox/sing-box:Shadowsocks"|"NekoBox/sing-box:Trojan"|"NekoBox/sing-box:VMess + WS (Argo)"|"NekoBox/sing-box:VLESS + WS (Argo)") ;;
       *) continue ;;
     esac
     print_link "$f" | grep -E '^(vless|vmess|hysteria2|hy2|tuic|anytls|ss|trojan)://' >>"$tmp" || true
@@ -2328,6 +2343,25 @@ add_trojan() {
   apply_json "$obj"
   save_node "$tag" "$(jq -n --arg tag "$tag" --arg host "$host" --argjson port "$port" --arg pw "$password" --arg sni "$TLS_HOST" --argjson ins "$TLS_INS" \
     '{protocol:"Trojan",tag:$tag,server:$host,port:$port,password:$pw,sni:$sni,insecure:$ins}')"
+  add_mux_hint "$tag" "$obj"
+  echo "防火墙：请在系统防火墙和云安全组放行 TCP $port。"
+}
+add_vless() {
+  # VLESS + TLS（标准 TCP + TLS，不带 xtls-rprx-vision）：可以用 sing-box 多路复用，与 Reality + Vision 互补
+  local tag port uuid obj host
+  echo "本项创建 VLESS + TLS 入站（标准 TCP + TLS，不带 xtls-rprx-vision），默认每个节点独立自签证书。"
+  echo "该协议可以用 sing-box 多路复用（添加时加 --mux，或之后运行 $(self_cmd) mux on）；菜单 20 的 VLESS + TLS 是 Xray 节点，与本项不同。"
+  ask_tag tag vless
+  ask_port port "TCP 端口" "$(free_port 443 tcp)" tcp
+  host="$(public_host)"
+  setup_tls "$tag"
+  uuid="$(new_uuid)"
+  obj="$(jq -n --arg tag "$tag" --argjson port "$port" --arg uuid "$uuid" --arg cert "$TLS_CERT" --arg key "$TLS_KEY" \
+    '{type:"vless",tag:$tag,listen:"::",listen_port:$port,tcp_fast_open:true,users:[{uuid:$uuid}],tls:{enabled:true,certificate_path:$cert,key_path:$key}}')"
+  obj="$(mux_obj_opt "$obj")"
+  apply_json "$obj"
+  save_node "$tag" "$(jq -n --arg tag "$tag" --arg host "$host" --argjson port "$port" --arg uuid "$uuid" --arg sni "$TLS_HOST" --argjson ins "$TLS_INS" \
+    '{protocol:"VLESS + TLS",tag:$tag,server:$host,port:$port,uuid:$uuid,sni:$sni,insecure:$ins}')"
   add_mux_hint "$tag" "$obj"
   echo "防火墙：请在系统防火墙和云安全组放行 TCP $port。"
 }
@@ -2988,7 +3022,7 @@ TXT
 tg_add_node() {
   # $1 协议；其余为 --选项
   local proto="${1:-}"
-  [[ -n "$proto" ]] || die "用法：/add reality|hy2|tuic|anytls|trojan|ss|vmess|argo [--选项]"
+  [[ -n "$proto" ]] || die "用法：/add reality|vless-tls|hy2|tuic|anytls|trojan|ss|vmess|argo [--选项]"
   shift
   (
     TG_SUPPRESS_AUTOPUSH=1
@@ -2997,6 +3031,7 @@ tg_add_node() {
     prepare_manage >&2
     case "${proto,,}" in
       reality|vless) add_reality ;;
+      vless-tls|vless-mux) add_vless ;;
       hy2|hysteria2) add_hy2 ;;
       tuic) add_tuic ;;
       anytls) add_anytls ;;
@@ -4359,7 +4394,7 @@ status() {
 firewall_help() {
   cat <<'TXT'
 本脚本不会自动修改防火墙。请仅放行你实际使用的节点端口：
-  Reality / AnyTLS / Shadowsocks / Telegram SOCKS5 / Trojan / Xray VLESS + TLS：TCP
+  Reality / VLESS + TLS（菜单 35）/ AnyTLS / Shadowsocks / Telegram SOCKS5 / Trojan / Xray VLESS + TLS：TCP
   Hysteria2 / TUIC：UDP
   端口转发：按添加时选择的 tcp / udp / both 放行
   Argo（Cloudflare Tunnel）：本机 WebSocket 入站只监听 127.0.0.1，不需要对外放行端口；只需本机可以出站访问 Cloudflare
@@ -4655,11 +4690,11 @@ cmd_mux_client() {
   [[ -f "$f" ]] || die "找不到节点凭据文件：$f"
   proto="$(jq -r '.protocol // empty' "$f")"
   case "$proto" in
-    VMess|Trojan|Shadowsocks) ;;
+    VMess|Trojan|Shadowsocks|"VLESS + TLS") ;;
     *) die "协议“$proto”不使用 sing-box 多路复用（Reality+Vision 与 mux 互斥；Hysteria2/TUIC 自带多路复用；AnyTLS 自带复用与 padding；Xray 节点走 Xray mux）" ;;
   esac
   node_mux_enabled "$tag" || die "节点 $tag 尚未启用多路复用；先运行 $(self_cmd) mux on $tag"
-  link="$(print_link "$f" | grep -E '^(vmess|trojan|ss)://' | head -n1 || true)"
+  link="$(print_link "$f" | grep -E '^(vless|vmess|trojan|ss)://' | head -n1 || true)"
   [[ -n "$link" ]] || die "无法从节点凭据生成分享链接"
   parse_share_link "$link"
   pad="$(node_mux_padding "$tag")"
@@ -5096,8 +5131,9 @@ singbox-manager ${SCRIPT_VERSION}
   tgbot [菜单]     同 tg 机器人子命令（不带参数时打开机器人菜单）
   links            查看所有节点的参数和分享链接
   vmess|add-vmess  添加 VMess AEAD（TCP）节点
+  vless|add-vless  添加 VLESS + TLS（TCP，不带 Vision，支持多路复用）节点
   trojan|add-trojan 添加 Trojan 节点（TLS + 密码）
-  add <协议> [选项] 添加节点（可脚本化）：reality|vless-reality|hy2|tuic|anytls|trojan|ss|vmess|argo|tg|xray
+  add <协议> [选项] 添加节点（可脚本化）：reality|vless-reality|vless|hy2|tuic|anytls|trojan|ss|vmess|argo|tg|xray
   argo [add|list|url|log|remove]  管理 Argo（Cloudflare Tunnel）节点
   scan-sni [选项]  Reality SNI 扫描：--region 地区 / --category 分类 / --list 列表 / --file 文件 / --auto
   add-all          新增全部 8 类节点并输出 v2rayNG / NekoBox 两组 Base64 导入内容
@@ -5132,7 +5168,7 @@ singbox-manager ${SCRIPT_VERSION}
   --sni <域名|auto>              Reality SNI；auto = 按出口地区扫描后自动选最快的
   --fps <chrome,firefox|all>     客户端 TLS 指纹（Reality / AnyTLS）
   --method <加密方式>            Shadowsocks 加密方式
-  --mux                          添加 VMess / Trojan / Shadowsocks 时顺便启用多路复用（需客户端支持）
+  --mux                          添加 VMess / VLESS + TLS / Trojan / Shadowsocks 时顺便启用多路复用（需客户端支持）
   --mux-padding                  multiplex padding（需客户端也开启；默认关闭）
   --domain / --tls-host <域名>   TLS 证书的域名或 IP（Trojan / Hysteria2 / TUIC / AnyTLS / Argo 命名隧道）
   --self-signed                  强制使用自签证书（默认就是自签）
@@ -5173,7 +5209,8 @@ add_single_inbound() {
   echo "8) VMess AEAD 入站（TCP；alterId=0）"
   echo "9) Trojan（TLS + 密码）"
   echo "10) Argo（Cloudflare Tunnel + VMess/VLESS WS）"
-  if ! read -r -p "选择 [1-10，默认 1]: " choice; then
+  echo "11) VLESS + TLS 入站（TCP；支持多路复用；非 Xray）"
+  if ! read -r -p "选择 [1-11，默认 1]: " choice; then
     echo "没有选择，已取消。"
     return 0
   fi
@@ -5188,6 +5225,7 @@ add_single_inbound() {
     8) add_vmess ;;
     9) add_trojan ;;
     10) add_argo ;;
+    11) add_vless ;;
     *) echo "无效选项，没有添加入站。" ;;
   esac
 }
@@ -5230,8 +5268,9 @@ menu() {
     echo "32) 修改 Reality 节点 SNI（握手域名）"
     echo "33) 修改节点名称（自定义别名）"
     echo "34) 多路复用（Multiplex）/ TCP Fast Open 开关（VMess、VLESS 无 Vision、Trojan、Shadowsocks）"
+    echo "35) 添加 VLESS + TLS（标准 TCP + TLS，不带 Vision；支持多路复用；非 Xray）"
     echo "0) 退出"
-    read -r -p "选择 [0-34]: " choice || exit 0
+    read -r -p "选择 [0-35]: " choice || exit 0
     case "$choice" in
       1) add_single_inbound ;;
       2) add_hy2 ;;
@@ -5267,6 +5306,7 @@ menu() {
       32) cmd_sni ;;
       33) cmd_rename ;;
       34) mux_menu ;;
+      35) add_vless ;;
       0) exit 0 ;;
       *) echo "无效选项" ;;
     esac
@@ -5335,6 +5375,7 @@ TXT
     menu) prepare_manage; menu ;;
     5|ss|shadowsocks|add-ss|sb5) prepare_manage; add_ss ;;
     vmess|add-vmess) prepare_manage; add_vmess ;;
+    vless|add-vless) prepare_manage; add_vless ;;
     trojan|add-trojan) prepare_manage; add_trojan ;;
     add|add-node)
       prepare_manage
@@ -5346,11 +5387,12 @@ TXT
         trojan) add_trojan ;;
         ss|shadowsocks|5) add_ss ;;
         vmess) add_vmess ;;
+        vless|vless-mux|vless-tcp) add_vless ;;
         argo|cloudflared) add_argo ;;
         tg|telegram|socks5) add_telegram_socks ;;
         xray|vless-tls) xray_add_node ;;
         "") add_single_inbound ;;
-        *) die "未知协议：${2}（可用：reality、hy2、tuic、anytls、trojan、ss、vmess、argo、tg、xray）" ;;
+        *) die "未知协议：${2}（可用：reality、vless、hy2、tuic、anytls、trojan、ss、vmess、argo、tg、xray）" ;;
       esac ;;
     argo) cmd_argo "${2:-add}" "${3:-}" "${4:-}" ;;
     scan-sni|sni-scan|scan) cmd_scan_sni ;;
