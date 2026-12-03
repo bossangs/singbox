@@ -13,7 +13,7 @@ set -Eeuo pipefail
 umask 077
 trap 'echo "脚本异常退出（第 ${LINENO} 行：${BASH_COMMAND}，退出码 $?）" >&2' ERR
 
-SCRIPT_VERSION="2026.11.22.01"
+SCRIPT_VERSION="2026.12.03.01"
 MARK="# @bossangs-singbox-manager"
 XRAY_MARK="# @bossangs-singbox-xray"
 XRAY_USER="singbox-xray"
@@ -172,7 +172,7 @@ valid_tag() {
 declare -A OPTS=()
 PARGS=()
 NONINT=0
-BOOL_OPTS=" yes non-interactive self-signed auto quick json help auto-push tg-push "
+BOOL_OPTS=" yes non-interactive self-signed auto quick json help auto-push tg-push mux mux-padding "
 optv() {
   # 依次取第一个非空的选项值，没有时输出空（始终返回 0，避免 set -e 误退出）
   local x
@@ -1739,6 +1739,9 @@ print_link() {
       ;;
     *) echo "（未知协议 $proto，无法生成分享链接）" ;;
   esac
+  if node_mux_enabled "$(jq -r '.tag // empty' "$f" 2>/dev/null || true)"; then
+    echo "多路复用：已启用（sing-box / NekoBox 客户端需在出站加入 multiplex；$(self_cmd) mux client $(jq -r '.tag' "$f") 输出客户端 JSON）"
+  fi
 }
 print_client_payload() {
   # $1 客户端组；按核心支持情况筛选 URI，然后按行合并并 Base64 编码。
@@ -2217,7 +2220,8 @@ add_reality() {
   [[ -n "$priv" && -n "$pub" ]] || die "无法解析 sing-box reality-keypair 输出"
   sid="$(random_hex 8)"
   obj="$(jq -n --arg tag "$tag" --argjson port "$port" --arg uuid "$uuid" --arg sni "$sni" --arg priv "$priv" --arg sid "$sid" \
-    '{type:"vless",tag:$tag,listen:"::",listen_port:$port,users:[{uuid:$uuid,flow:"xtls-rprx-vision"}],tls:{enabled:true,server_name:$sni,reality:{enabled:true,handshake:{server:$sni,server_port:443},private_key:$priv,short_id:[$sid]}}}')"
+    '{type:"vless",tag:$tag,listen:"::",listen_port:$port,tcp_fast_open:true,users:[{uuid:$uuid,flow:"xtls-rprx-vision"}],tls:{enabled:true,server_name:$sni,reality:{enabled:true,handshake:{server:$sni,server_port:443},private_key:$priv,short_id:[$sid]}}}')"
+  opt_bool mux mux-padding && echo "提示：VLESS + Reality + Vision 与 multiplex 互斥，本节点不添加 multiplex（tcp_fast_open 已打开）。"
   apply_json "$obj"
   save_node "$tag" "$(jq -n --arg tag "$tag" --arg uuid "$uuid" --arg host "$host" --argjson port "$port" --arg sni "$sni" --arg pub "$pub" --arg sid "$sid" --argjson fps "$(fps_json "$fps")" \
     '{protocol:"VLESS + Reality",tag:$tag,server:$host,port:$port,uuid:$uuid,flow:"xtls-rprx-vision",security:"reality",sni:$sni,public_key:$pub,short_id:$sid,fps:$fps}')"
@@ -2231,10 +2235,12 @@ add_vmess() {
   host="$(public_host)"
   uuid="$(new_uuid)"
   obj="$(jq -n --arg tag "$tag" --argjson port "$port" --arg uuid "$uuid" \
-    '{type:"vmess",tag:$tag,listen:"::",listen_port:$port,users:[{name:$tag,uuid:$uuid,alterId:0}]}')"
+    '{type:"vmess",tag:$tag,listen:"::",listen_port:$port,tcp_fast_open:true,users:[{name:$tag,uuid:$uuid,alterId:0}]}')"
+  obj="$(mux_obj_opt "$obj")"
   apply_json "$obj"
   save_node "$tag" "$(jq -n --arg tag "$tag" --arg host "$host" --argjson port "$port" --arg uuid "$uuid" \
     '{protocol:"VMess",tag:$tag,server:$host,port:$port,uuid:$uuid,alter_id:0,security:"auto",network:"tcp"}')"
+  add_mux_hint "$tag" "$obj"
   echo "防火墙：请在系统防火墙和云安全组放行 TCP $port。"
 }
 add_hy2() {
@@ -2275,7 +2281,7 @@ add_anytls() {
   choose_fps fps chrome
   password="$(openssl rand -hex 24)"
   obj="$(jq -n --arg tag "$tag" --argjson port "$port" --arg password "$password" --arg cert "$TLS_CERT" --arg key "$TLS_KEY" \
-    '{type:"anytls",tag:$tag,listen:"::",listen_port:$port,users:[{name:"user",password:$password}],tls:{enabled:true,certificate_path:$cert,key_path:$key}}')"
+    '{type:"anytls",tag:$tag,listen:"::",listen_port:$port,tcp_fast_open:true,users:[{name:"user",password:$password}],tls:{enabled:true,certificate_path:$cert,key_path:$key}}')"
   apply_json "$obj"
   save_node "$tag" "$(jq -n --arg tag "$tag" --arg host "$host" --argjson port "$port" --arg password "$password" --arg sni "$TLS_HOST" --argjson ins "$TLS_INS" --argjson fps "$(fps_json "$fps")" \
     '{protocol:"AnyTLS",tag:$tag,server:$host,port:$port,password:$password,sni:$sni,insecure:$ins,fps:$fps}')"
@@ -2297,10 +2303,12 @@ add_ss() {
     *) password="$(openssl rand -hex 24)" ;;
   esac
   obj="$(jq -n --arg tag "$tag" --argjson port "$port" --arg method "$method" --arg password "$password" \
-    '{type:"shadowsocks",tag:$tag,listen:"::",listen_port:$port,method:$method,password:$password}')"
+    '{type:"shadowsocks",tag:$tag,listen:"::",listen_port:$port,tcp_fast_open:true,method:$method,password:$password}')"
+  obj="$(mux_obj_opt "$obj")"
   apply_json "$obj"
   save_node "$tag" "$(jq -n --arg tag "$tag" --arg host "$host" --argjson port "$port" --arg method "$method" --arg password "$password" \
     '{protocol:"Shadowsocks",tag:$tag,server:$host,port:$port,method:$method,password:$password}')"
+  add_mux_hint "$tag" "$obj"
   echo "防火墙：请在系统防火墙和云安全组放行 TCP $port。"
 }
 add_trojan() {
@@ -2312,10 +2320,12 @@ add_trojan() {
   setup_tls "$tag"
   password="$(openssl rand -base64 24 | tr -d '=+/' | cut -c1-32)"
   obj="$(jq -n --arg tag "$tag" --argjson port "$port" --arg pw "$password" --arg cert "$TLS_CERT" --arg key "$TLS_KEY" \
-    '{type:"trojan",tag:$tag,listen:"::",listen_port:$port,users:[{name:"user",password:$pw}],tls:{enabled:true,certificate_path:$cert,key_path:$key}}')"
+    '{type:"trojan",tag:$tag,listen:"::",listen_port:$port,tcp_fast_open:true,users:[{name:"user",password:$pw}],tls:{enabled:true,certificate_path:$cert,key_path:$key}}')"
+  obj="$(mux_obj_opt "$obj")"
   apply_json "$obj"
   save_node "$tag" "$(jq -n --arg tag "$tag" --arg host "$host" --argjson port "$port" --arg pw "$password" --arg sni "$TLS_HOST" --argjson ins "$TLS_INS" \
     '{protocol:"Trojan",tag:$tag,server:$host,port:$port,password:$pw,sni:$sni,insecure:$ins}')"
+  add_mux_hint "$tag" "$obj"
   echo "防火墙：请在系统防火墙和云安全组放行 TCP $port。"
 }
 
@@ -4454,7 +4464,10 @@ cmd_bbr_status() {
   if bbr_set_paths "$INIT_SYS" && [[ -f "$BBR_SYSCTL_FILE" ]] && grep -Fq -- "$BBR_MARK_BEGIN" "$BBR_SYSCTL_FILE"; then
     echo "BBR 配置位置：$BBR_SYSCTL_FILE"
   fi
+  echo "TCP Fast Open：$(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null || echo 未知)（0 关闭 / 1 客户端 / 2 服务端 / 3 两者）"
+  echo "idle 后慢启动：$(sysctl -n net.ipv4.tcp_slow_start_after_idle 2>/dev/null || echo 未知)（0 = 空闲后保留拥塞窗口）"
   echo "默认队列规则未由管理器修改。"
+  echo "若使用菜单 22 写入的配置，队列规则为 fq（/etc/sysctl.d/99-custom.conf）。"
 }
 cmd_bbr_apply() {
   local conf="/etc/sysctl.d/99-custom.conf"
@@ -4470,6 +4483,10 @@ net.ipv4.tcp_window_scaling=1
 net.ipv4.tcp_adv_win_scale=1
 net.ipv4.tcp_moderate_rcvbuf=1
 net.ipv4.tcp_ecn=2
+net.ipv4.tcp_fastopen=3
+net.ipv4.tcp_slow_start_after_idle=0
+net.ipv4.tcp_max_syn_backlog=8192
+net.core.somaxconn=8192
 net.core.rmem_max=67108864
 net.core.wmem_max=67108864
 net.ipv4.tcp_rmem=8192 174760 67108864
@@ -4492,6 +4509,8 @@ EOF
   echo "已写入 $conf 并执行 sysctl --system 生效。"
   echo "当前拥塞控制：$(cat "$BBR_CC_FILE" 2>/dev/null || sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)"
   echo "当前队列规则：$(sysctl -n net.core.default_qdisc 2>/dev/null || echo 未知)"
+  echo "当前 TCP Fast Open：$(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null || echo 未知)（3 = 客户端与服务端都启用；sing-box 入站需同时打开 tcp_fast_open）"
+  echo "当前 idle 后慢启动：$(sysctl -n net.ipv4.tcp_slow_start_after_idle 2>/dev/null || echo 未知)（0 = 空闲后保留拥塞窗口）"
 }
 cmd_bbr_reset() {
   local previous saved_init available current answer
@@ -4514,6 +4533,176 @@ cmd_bbr_reset() {
   if ! bbr_remove_block "$BBR_MODULES_FILE"; then echo "算法已恢复，但模块加载标记未移除；状态保留，请检查 $BBR_MODULES_FILE。"; return 0; fi
   rm -f -- "$BBR_STATE"
   echo "已恢复原 TCP 算法，并移除管理器的持久化配置。"
+}
+# ---------- 多路复用（Multiplex）与 TCP Fast Open ----------
+# 只有 VMess、VLESS（不带 xtls-rprx-vision）、Trojan、Shadowsocks 入站支持 sing-box 的 multiplex。
+# 不适用：VLESS + Reality + Vision（Vision 与 mux 互斥）、Hysteria2 / TUIC（QUIC 自带多路复用）、
+# AnyTLS（协议自带多路复用与 padding）、Argo（WebSocket + Cloudflare 隧道）、Xray 节点（Xray 自己的 mux）。
+# 入站打开 multiplex 不会拒绝未开 mux 的普通连接，所以对现有客户端保持兼容；
+# 但 padding 打开后，已开 mux 的客户端也必须打开 padding，否则会被拒绝。
+MUX_PROTO_HINT="VMess、VLESS（不带 xtls-rprx-vision）、Trojan、Shadowsocks"
+MUX_ELIGIBLE_JQ='select((.type == "vmess" or .type == "vless" or .type == "trojan" or .type == "shadowsocks"))
+  | select((.transport.type? // "") == "")
+  | select(([.users[]?.flow? // empty] | map(select(. != "")) | length) == 0)'
+mux_eligible_tags() {
+  [[ -f "$CONF" ]] || return 0
+  jq -r ".inbounds[]? | $MUX_ELIGIBLE_JQ | .tag" "$CONF" 2>/dev/null || true
+}
+node_mux_enabled() {
+  [[ -f "$CONF" ]] || return 1
+  jq -e --arg t "$1" '[.inbounds[]? | select(.tag == $t) | select(.multiplex.enabled == true)] | length > 0' "$CONF" >/dev/null 2>&1
+}
+node_mux_padding() {
+  local v="false"
+  if [[ -f "$CONF" ]]; then
+    v="$(jq -r --arg t "$1" '([.inbounds[]? | select(.tag == $t) | .multiplex.padding] | first) // false' "$CONF" 2>/dev/null || echo false)"
+  fi
+  [[ "$v" == true ]] && echo true || echo false
+}
+mux_obj_opt() {
+  # 命令行给了 --mux / --mux-padding 时，把 multiplex 加进入站对象；padding 由 --mux-padding 决定
+  local obj="$1" pad=false
+  if opt_bool mux mux-padding; then
+    opt_bool mux-padding && pad=true
+    jq --argjson pad "$pad" '. + {multiplex:{enabled:true,padding:$pad}}' <<<"$obj"
+  else
+    printf '%s' "$obj"
+  fi
+}
+mux_state_word() { [[ "$1" == true ]] && echo 开 || echo 关; }
+add_mux_hint() {
+  # $1：节点名；$2：刚生成的入站对象。新节点默认只开 tcp_fast_open，mux 需显式开启
+  local tag="$1" obj="$2" pad
+  if [[ "$(jq -r '.multiplex.enabled // false' <<<"$obj")" == true ]]; then
+    pad="$(jq -r '.multiplex.padding // false' <<<"$obj")"
+    echo "多路复用已启用（h2mux，padding $(mux_state_word "$pad")，tcp_fast_open 已打开）；客户端必须用 sing-box / NekoBox 的 mux 且 padding 一致，出站 JSON：$(self_cmd) mux client $tag。"
+  else
+    echo "低延迟提示：tcp_fast_open 已打开；如需多路复用，运行 $(self_cmd) mux on $tag（客户端需支持 sing-box mux；Xray / v2rayNG 请在客户端关闭自己的 mux）。"
+  fi
+}
+mux_tfo_note() {
+  # 入站 tcp_fast_open 需要内核 net.ipv4.tcp_fastopen 包含服务端位（2）
+  local v
+  v="$(cat /proc/sys/net/ipv4/tcp_fastopen 2>/dev/null || true)"
+  [[ "$v" =~ ^[0-9]+$ ]] || return 0
+  (( (10#$v & 2) != 0 )) || echo "提示：本机 net.ipv4.tcp_fastopen=$v 未包含服务端位（2），入站 tcp_fast_open 不会真正生效；运行 $(self_cmd) bbr 会设为 3（客户端与服务端都启用）。"
+}
+cmd_mux_status() {
+  local any=0 tag type enabled padding tfo
+  echo "多路复用（Multiplex）与 TCP Fast Open 状态"
+  echo "适用协议：$MUX_PROTO_HINT"
+  while IFS=$'\t' read -r tag type enabled padding tfo; do
+    [[ -n "${tag:-}" ]] || continue
+    any=1
+    echo "- $tag（$type）：mux $(mux_state_word "$enabled")，padding $(mux_state_word "$padding")，tcp_fast_open $(mux_state_word "$tfo")"
+  done < <(jq -r ".inbounds[]? | $MUX_ELIGIBLE_JQ
+    | [.tag, .type, ((.multiplex.enabled // false) | tostring), ((.multiplex.padding // false) | tostring), ((.tcp_fast_open // false) | tostring)] | @tsv" "$CONF" 2>/dev/null || true)
+  (( any )) || echo "（当前没有适用多路复用的入站）"
+  echo "未列出、也不需要加 mux 的：VLESS + Reality + Vision、Hysteria2、TUIC、AnyTLS、Argo。"
+  mux_tfo_note
+  echo "用法：$(self_cmd) mux on [名称|all]、$(self_cmd) mux off [名称|all]、$(self_cmd) mux padding on|off、$(self_cmd) mux client <名称>。"
+}
+cmd_mux_set() {
+  local mode="$1" sel="${2:-all}" tag arr chosen=() tags=() pad=false
+  while IFS= read -r tag; do [[ -n "$tag" ]] && tags+=("$tag"); done < <(mux_eligible_tags)
+  ((${#tags[@]})) || { echo "当前没有适用多路复用的入站（$MUX_PROTO_HINT）。"; return 0; }
+  if [[ "$sel" == all || -z "$sel" ]]; then
+    chosen=("${tags[@]}")
+  else
+    for tag in "${tags[@]}"; do [[ "$tag" == "$sel" ]] && chosen+=("$tag"); done
+    ((${#chosen[@]})) || { echo "节点“$sel”不适用多路复用（只支持 $MUX_PROTO_HINT；Reality+Vision / QUIC / AnyTLS / Argo 不在其中）。可用节点："; printf '  %s\n' "${tags[@]}"; return 0; }
+  fi
+  arr="$(printf '%s\n' "${chosen[@]}" | jq -R . | jq -s .)"
+  if [[ "$mode" == on ]]; then
+    opt_bool mux-padding && pad=true
+    commit_jq --argjson tags "$arr" --argjson pad "$pad" '
+      .inbounds |= map(
+        if ((.tag as $t | $tags | index($t)) != null) then
+          . + {tcp_fast_open: true, multiplex: {enabled: true, padding: $pad}}
+        else . end)'
+    echo "已为 ${#chosen[@]} 个节点启用多路复用（h2mux，padding $(mux_state_word "$pad")，同时打开 tcp_fast_open）：${chosen[*]}"
+    echo "客户端必须同样开启 mux（sing-box / NekoBox 用 h2mux，padding 与服务器一致）；Xray / v2rayNG 的 mux 与 sing-box mux 不兼容，请在客户端关闭 mux。"
+    echo "客户端出站 JSON：$(self_cmd) mux client <名称>。"
+    mux_tfo_note
+  else
+    commit_jq --argjson tags "$arr" '
+      .inbounds |= map(
+        if ((.tag as $t | $tags | index($t)) != null) then del(.multiplex) else . end)'
+    echo "已关闭 ${#chosen[@]} 个节点的多路复用：${chosen[*]}（tcp_fast_open 保留）"
+  fi
+}
+cmd_mux_padding() {
+  local want="$1" b
+  case "$want" in
+    on|true|1|enable) b=true ;;
+    off|false|0|disable) b=false ;;
+    *) echo "用法：$(self_cmd) mux padding on|off（padding 默认关闭；打开后客户端 padding 必须同样打开）"; return 0 ;;
+  esac
+  if ! jq -e '[.inbounds[]? | select(.multiplex.enabled == true)] | length > 0' "$CONF" >/dev/null 2>&1; then
+    echo "还没有启用多路复用的节点；先运行 $(self_cmd) mux on。"
+    return 0
+  fi
+  commit_jq --argjson b "$b" '.inbounds |= map(if (.multiplex.enabled == true) then .multiplex.padding = $b else . end)'
+  echo "已把已启用 mux 的节点 padding 设为 $(mux_state_word "$b")。客户端 padding 与服务器不一致时会连不上。"
+}
+cmd_mux_client() {
+  local tag="${1:-}" f link proto pad out
+  [[ -n "$tag" ]] || die "用法：$(self_cmd) mux client <节点名称>（名称见 $(self_cmd) mux status）"
+  f="$DATA/$tag.json"
+  [[ -f "$f" ]] || die "找不到节点凭据文件：$f"
+  proto="$(jq -r '.protocol // empty' "$f")"
+  case "$proto" in
+    VMess|Trojan|Shadowsocks) ;;
+    *) die "协议“$proto”不使用 sing-box 多路复用（Reality+Vision 与 mux 互斥；Hysteria2/TUIC 自带多路复用；AnyTLS 自带复用与 padding；Xray 节点走 Xray mux）" ;;
+  esac
+  node_mux_enabled "$tag" || die "节点 $tag 尚未启用多路复用；先运行 $(self_cmd) mux on $tag"
+  link="$(print_link "$f" | grep -E '^(vmess|trojan|ss)://' | head -n1 || true)"
+  [[ -n "$link" ]] || die "无法从节点凭据生成分享链接"
+  parse_share_link "$link"
+  pad="$(node_mux_padding "$tag")"
+  out="$(jq -c --arg tag "$tag" --argjson pad "$pad" '. + {tag: $tag, multiplex: {enabled: true, protocol: "h2mux", padding: $pad}, tcp_fast_open: true}' <<<"$PARSED_OUT")"
+  echo "sing-box 客户端出站（已带 multiplex + tcp_fast_open；放进客户端 outbounds，并在 route 里指向它）："
+  jq . <<<"$out"
+  echo "说明：服务器 padding 为 $(mux_state_word "$pad")，客户端必须一致；Xray / v2rayNG 请关闭 mux。"
+}
+mux_menu() {
+  local choice tag
+  while true; do
+    echo
+    echo "========== 多路复用（Multiplex）/ TCP Fast Open =========="
+    echo "适用：$MUX_PROTO_HINT；入站打开 multiplex 不影响未开 mux 的客户端。"
+    echo "1) 查看多路复用状态"
+    echo "2) 为全部适用节点启用（h2mux，padding 关闭）"
+    echo "3) 为指定节点启用"
+    echo "4) 关闭全部适用节点的多路复用"
+    echo "5) 打开/关闭 padding（已启用 mux 的节点）"
+    echo "6) 输出客户端 sing-box 出站 JSON"
+    echo "0) 返回"
+    read -r -p "选择 [0-6]: " choice || return 0
+    case "${choice:-0}" in
+      1) cmd_mux_status ;;
+      2) cmd_mux_set on all ;;
+      3) cmd_mux_status; prompt tag "要启用 mux 的节点名称" ""; [[ -n "$tag" ]] && cmd_mux_set on "$tag" ;;
+      4) cmd_mux_set off all ;;
+      5) echo "1) padding 开（客户端必须也开）  2) padding 关"; read -r -p "选择 [1-2]: " choice || choice=2
+         case "${choice:-2}" in 1) cmd_mux_padding on ;; 2) cmd_mux_padding off ;; *) echo "无效选项" ;; esac ;;
+      6) cmd_mux_status; prompt tag "节点名称" ""; [[ -n "$tag" ]] && cmd_mux_client "$tag" ;;
+      0) return 0 ;;
+      *) echo "无效选项" ;;
+    esac
+  done
+}
+cmd_mux() {
+  local sub="${1:-menu}"
+  case "$sub" in
+    menu) mux_menu ;;
+    status|show|list) cmd_mux_status ;;
+    on|enable) cmd_mux_set on "${2:-all}" ;;
+    off|disable) cmd_mux_set off "${2:-all}" ;;
+    padding|pad) cmd_mux_padding "${2:-}" ;;
+    client|json|out) cmd_mux_client "${2:-}" ;;
+    *) usage; exit 2 ;;
+  esac
 }
 du_kib() {
   local path="$1" value
@@ -4909,7 +5098,8 @@ singbox-manager ${SCRIPT_VERSION}
   argo [add|list|url|log|remove]  管理 Argo（Cloudflare Tunnel）节点
   scan-sni [选项]  Reality SNI 扫描：--region 地区 / --category 分类 / --list 列表 / --file 文件 / --auto
   add-all          新增全部 8 类节点并输出 v2rayNG / NekoBox 两组 Base64 导入内容
-  bbr [status|reset] 自动选用内核支持的标准 TCP BBR；status 查看，reset 恢复
+  bbr [status|reset] TCP BBR + fq + TCP Fast Open 等内核参数（写入 /etc/sysctl.d/99-custom.conf）；status 查看，reset 恢复
+  mux [status|on|off|padding|client]  多路复用（Multiplex）与 TCP Fast Open：VMess / VLESS（无 Vision）/ Trojan / Shadowsocks
   storage          统计管理脚本、节点数据、备份和日志的磁盘占用（只读）
   traffic [show|disable] 查看/启停 sing-box 入站与出站累计流量
   watchdog [enable|status|check|disable]  管理 sing-box / Xray 节点服务看门狗
@@ -4939,6 +5129,8 @@ singbox-manager ${SCRIPT_VERSION}
   --sni <域名|auto>              Reality SNI；auto = 按出口地区扫描后自动选最快的
   --fps <chrome,firefox|all>     客户端 TLS 指纹（Reality / AnyTLS）
   --method <加密方式>            Shadowsocks 加密方式
+  --mux                          添加 VMess / Trojan / Shadowsocks 时顺便启用多路复用（需客户端支持）
+  --mux-padding                  multiplex padding（需客户端也开启；默认关闭）
   --domain / --tls-host <域名>   TLS 证书的域名或 IP（Trojan / Hysteria2 / TUIC / AnyTLS / Argo 命名隧道）
   --self-signed                  强制使用自签证书（默认就是自签）
   --cert <cert.pem> --key <key.pem>  使用已有证书（例如 acme.sh / Let's Encrypt）
@@ -4958,6 +5150,8 @@ singbox-manager ${SCRIPT_VERSION}
   $(self_cmd) add trojan --domain vps.example.com --self-signed -y
   $(self_cmd) add hy2 --port 8443 -y
   $(self_cmd) add argo --proto vmess --quick -y
+  $(self_cmd) add trojan --mux --port 20443 -y
+  $(self_cmd) mux on all
   $(self_cmd) add argo --proto vless --token <TOKEN> --domain argo.example.com -y
   $(self_cmd) scan-sni --region JP
   $(self_cmd) scan-sni --category dev --auto
@@ -5032,8 +5226,9 @@ menu() {
     echo "31) 推送节点分享链接到 Telegram（全部或单个）"
     echo "32) 修改 Reality 节点 SNI（握手域名）"
     echo "33) 修改节点名称（自定义别名）"
+    echo "34) 多路复用（Multiplex）/ TCP Fast Open 开关（VMess、VLESS 无 Vision、Trojan、Shadowsocks）"
     echo "0) 退出"
-    read -r -p "选择 [0-33]: " choice || exit 0
+    read -r -p "选择 [0-34]: " choice || exit 0
     case "$choice" in
       1) add_single_inbound ;;
       2) add_hy2 ;;
@@ -5068,6 +5263,7 @@ menu() {
       31) tg_push ;;
       32) cmd_sni ;;
       33) cmd_rename ;;
+      34) mux_menu ;;
       0) exit 0 ;;
       *) echo "无效选项" ;;
     esac
@@ -5184,6 +5380,7 @@ TXT
       esac ;;
     fp|fingerprint) need_jq; cmd_fp "${2:-}" "${*:3}" ;;
     port) prepare_manage; cmd_port "${2:-}" "${3:-}" ;;
+    mux|multiplex) prepare_manage; cmd_mux "${2:-menu}" "${3:-}" ;;
     links) need_jq; show_links ;;
     add-all) prepare_manage; add_all_protocols ;;
     bbr) case "${2:-apply}" in apply|auto) cmd_bbr_apply ;; status|show) cmd_bbr_status ;; reset|off|remove) cmd_bbr_reset ;; *) usage; exit 2 ;; esac ;;

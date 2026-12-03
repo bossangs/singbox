@@ -107,7 +107,7 @@ Telegram: https://t.me/tuiji_channel
 19) 修改节点端口
 20) 添加本机 VLESS + TLS 入站（域名连接；Xray；默认 XHTTP auto）
 21) 批量添加全部 8 类节点并输出 v2rayNG / NekoBox 两组 Base64
-22) 自动选择并启用服务器 TCP BBR（需要确认）
+22) 启用 TCP BBR 与内核网络优化（直接写入 /etc/sysctl.d/99-custom.conf）
 23) 查看管理脚本/节点数据/备份/日志占用
 24) 节点服务保活/看门狗（启用/状态/检查/停用）
 25) 查看 sing-box 入/出累计流量
@@ -117,10 +117,13 @@ Telegram: https://t.me/tuiji_channel
 29) Reality SNI 扫描（按地区/分类/自定义列表验证 TLS1.3、X25519、证书与 HTTP/2）
 30) Telegram 机器人（配置 / 测试 / 推送 / 启停 / 日志）
 31) 推送节点分享链接到 Telegram（全部或单个）
+32) 修改 Reality 节点 SNI（握手域名）
+33) 修改节点名称（自定义别名）
+34) 多路复用（Multiplex）/ TCP Fast Open 开关（VMess、VLESS 无 Vision、Trojan、Shadowsocks）
 0) 退出
 ```
 
-菜单 **1** 会先让你选择要添加的本机入站协议；直接回车默认创建 VLESS + Reality + Vision，也可选择 Hysteria2、TUIC、AnyTLS、Shadowsocks、Telegram SOCKS5、VLESS + TLS、VMess AEAD、Trojan 或 Argo。菜单 **2–6**、**20**、**26–28** 仍可直接添加对应协议。原有菜单项和编号保持不变，新增的 27–31 项放在最后。VMess 以 TCP 直连本机公网地址，使用 `alterId=0`，并生成标准 `vmess://` 链接。VLESS + Reality 入站的服务器地址自动识别或按需填写，UUID、Reality 密钥和 short ID 在本机生成，SNI 与客户端指纹可配置。示例链接里的 `packetEncoding=xudp` 是客户端 VLESS 出站设置，不是服务端入站字段；sing-box 客户端默认使用 xudp，因此本机入站不需要单独配置它。
+菜单 **1** 会先让你选择要添加的本机入站协议；直接回车默认创建 VLESS + Reality + Vision，也可选择 Hysteria2、TUIC、AnyTLS、Shadowsocks、Telegram SOCKS5、VLESS + TLS、VMess AEAD、Trojan 或 Argo。菜单 **2–6**、**20**、**26–28** 仍可直接添加对应协议。原有菜单项和编号保持不变，新增项一律顺延放在最后（32–34）。VMess 以 TCP 直连本机公网地址，使用 `alterId=0`，并生成标准 `vmess://` 链接。VLESS + Reality 入站的服务器地址自动识别或按需填写，UUID、Reality 密钥和 short ID 在本机生成，SNI 与客户端指纹可配置。示例链接里的 `packetEncoding=xudp` 是客户端 VLESS 出站设置，不是服务端入站字段；sing-box 客户端默认使用 xudp，因此本机入站不需要单独配置它。
 
 ### sing-box 入站 / 出站累计流量
 
@@ -523,8 +526,14 @@ sb tg disable     # 停止并移除服务文件与开机自启
 | `sb tg enable` / `start` / `stop` / `restart` | 安装并启停常驻机器人服务（systemd / OpenRC，服务名 `sing-box-tgbot`） |
 | `sb tg status` / `logs` / `disable` | 机器人状态、日志，停用并移除服务文件 |
 | `sb add-all` | 逐项新增全部 8 类节点，最后输出 v2rayNG 与 NekoBox/sing-box 两组 Base64 内容 |
-| `sb bbr` | 自动选择内核支持的标准 TCP BBR；确认后应用并持久化 |
-| `sb bbr status` / `sb bbr reset` | 查看 BBR 状态，或恢复修改前的拥塞控制算法 |
+| `sb bbr` | 把 27 项内核网络参数（BBR、fq、TCP Fast Open、tcp_slow_start_after_idle 等）写入 `/etc/sysctl.d/99-custom.conf` 并立即生效 |
+| `sb bbr status` / `sb bbr reset` | 查看 BBR / 队列规则 / TCP Fast Open 状态，或恢复修改前的拥塞控制算法 |
+| `sb mux` | 多路复用（Multiplex）/ TCP Fast Open 菜单 |
+| `sb mux status` | 列出适用节点的 mux、padding、`tcp_fast_open` 状态 |
+| `sb mux on [名称\|all]` | 为全部或指定节点启用 multiplex（h2mux，padding 关闭）并打开 `tcp_fast_open` |
+| `sb mux off [名称\|all]` | 关闭 multiplex（`tcp_fast_open` 保留） |
+| `sb mux padding on\|off` | 对已启用 mux 的节点统一打开/关闭 padding |
+| `sb mux client 名称` | 输出该节点对应的 sing-box 客户端出站 JSON（带 multiplex / tcp_fast_open） |
 | `sb storage` / `sb disk` | 统计管理器相关脚本、节点数据、备份和日志占用（只读） |
 | `sb watchdog enable/status/check/disable` | 手动启用、查看、立即检查修复或停用节点服务看门狗 |
 | `sb links` | 查看所有节点的参数和分享链接 |
@@ -558,9 +567,43 @@ sb tg disable     # 停止并移除服务文件与开机自启
 
 ## 服务器 TCP BBR
 
-管理菜单选 **22**，或运行 `sudo sb bbr`。这是服务器级 TCP 设置，不属于任何节点协议。脚本检查内核的 `tcp_available_congestion_control`，仅在标准算法 `bbr` 已注册时选择它；若不可用就保持原设置，不会下载或安装内核模块，也不会自动启用定制的 BBR2/BBR3。更换算法前会要求确认，并记下原算法；`sudo sb bbr status` 查看状态，`sudo sb bbr reset` 确认后恢复原算法并移除脚本写入的配置。
+管理菜单选 **22**，或运行 `sudo sb bbr`。这是服务器级 TCP 设置，不属于任何节点协议。内核需已注册标准 `bbr` 算法（Debian 9+ / Ubuntu 18.04+ / AlmaLinux 8+ 的默认内核都有）；若内核未注册，`sysctl` 会在该项报错。脚本会把 27 项参数写入 `/etc/sysctl.d/99-custom.conf` 并执行 `sysctl --system`，包括：
 
-持久化位置是 systemd 的 `/etc/sysctl.d/` 与 `/etc/modules-load.d/`，或 OpenRC 的 `/etc/sysctl.conf` 与 `/etc/modules`。BBR 对不同网络路径的收益并不相同，内核是否支持也不代表它在所有环境里都一定最快；这个自动选择依据内核注册状态，不会跑吞吐基准测试。为避免改动所有接口的队列行为，脚本不更改默认 qdisc；[Linux 上游 BBR 实现](https://github.com/torvalds/linux/blob/master/net/ipv4/tcp_bbr.c)说明 BBR 可与 `fq` 配合，未使用时会由 TCP 内部 pacing 处理。
+- 拥塞控制与队列：`net.ipv4.tcp_congestion_control=bbr`、`net.core.default_qdisc=fq`；
+- 握手与延迟：`net.ipv4.tcp_fastopen=3`（客户端与服务端都启用）、`net.ipv4.tcp_slow_start_after_idle=0`（空闲后不重置拥塞窗口）；
+- 连接接纳：`net.core.somaxconn=8192`、`net.ipv4.tcp_max_syn_backlog=8192`；
+- 缓冲区：`tcp_rmem` / `tcp_wmem` 与 `rmem_max` / `wmem_max` 到 64 MiB，另有 `tcp_mtu_probing`、`tcp_sack`、`tcp_window_scaling`、`tcp_ecn=2`、`tcp_no_metrics_save`、`tcp_rfc1337` 等；
+- 转发：IPv4 / IPv6 forwarding 与 `route_localnet`（中转、Argo、Xray 回环需要）。
+
+该文件由脚本整体覆盖写入，请勿把其他自定义参数放在这个文件里。`sudo sb bbr status` 查看当前拥塞控制、队列规则和 TCP Fast Open 值；`sudo sb bbr reset` 确认后恢复原拥塞控制算法。BBR 对不同网络路径的收益并不相同，内核是否支持也不代表它在所有环境里都一定最快。
+
+## 多路复用（Multiplex）与 TCP Fast Open
+
+管理菜单选 **34**，或运行 `sudo sb mux`。sing-box 的多路复用把多条连接合并到少数长连接上，减少握手次数，对网页浏览、多标签页这类小请求密集的流量延迟更友好；代价是单条连接突发拥塞时可能互相影响。
+
+适用范围（服务器端只会处理这些入站）：
+
+| 协议 | 支持情况 |
+| --- | --- |
+| VMess、Trojan、Shadowsocks | 支持，推荐开启 |
+| VLESS（不带 `xtls-rprx-vision`） | 支持；本脚本的 VLESS 节点默认带 Vision |
+| VLESS + Reality + Vision | **不可加**：Vision 与 mux 互斥 |
+| Hysteria2 / TUIC | **不需要**：QUIC 协议本身已多路复用 |
+| AnyTLS | **不需要**：协议自带多路复用与 padding |
+| Argo（WS + Cloudflare） | 默认不在适用列表中 |
+| Xray sidecar | 走 Xray 自己的 mux，不用 sing-box mux |
+
+行为：
+
+- 新节点默认打开 `tcp_fast_open`（入站字段），但 **不默认开启 mux**，避免未预期的客户端不匹配。
+- `sb mux on all` 会为全部适用入站写入 `multiplex: {enabled: true, padding: false}` 并打开 `tcp_fast_open`，一次性 `commit_jq` 提交（校验失败会自动恢复原配置）。
+- **服务器打开 mux 不会拒绝未开 mux 的普通连接**，只开 mux 的服务器对现有客户端保持兼容。
+- 客户端必须用支持 **sing-box mux** 的客户端（NekoBox / sing-box 内核）并开启 mux，协议默认 `h2mux`；**Xray / v2rayNG 的 mux（mux.cool）与 sing-box mux 不兼容**，这类客户端请关闭自己的 mux，否则连不上。
+- `padding` 默认关闭。服务器打开 padding 后，已开 mux 的客户端也必须打开 padding，否则会被拒绝；两端不一致的表现是能握手但很快断开。
+- `sb mux client 名称` 直接打印该节点对应的 sing-box 客户端出站 JSON（含 `multiplex`、`tcp_fast_open`），粘进客户端 `outbounds` 即可，并保证 padding 与服务器一致。
+- 添加节点时也可用 `--mux`（或 `--mux-padding`）一次性给新节点开启：`sb add trojan --mux -y`。
+
+改完配置脚本会重新校验并重启 sing-box；`sb mux status` 可随时核对每个节点的 mux / padding / TCP Fast Open 状态。
 
 ## 管理器占用空间统计
 
