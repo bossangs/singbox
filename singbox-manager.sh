@@ -13,7 +13,7 @@ set -Eeuo pipefail
 umask 077
 trap 'echo "脚本异常退出（第 ${LINENO} 行：${BASH_COMMAND}，退出码 $?）" >&2' ERR
 
-SCRIPT_VERSION="2026.12.03.01"
+SCRIPT_VERSION="2026.12.03.02"
 MARK="# @bossangs-singbox-manager"
 XRAY_MARK="# @bossangs-singbox-xray"
 XRAY_USER="singbox-xray"
@@ -1625,7 +1625,7 @@ ask_tag() {
 # ---------- 分享链接 ----------
 print_link() {
   # 根据节点凭据文件生成分享链接（服务器地址取文件里的 server 字段）
-  local f="$1" proto h userinfo encoded_server encoded_user encoded_pass port https_link tg_link
+  local f="$1" proto h userinfo encoded_server encoded_user encoded_pass port https_link tg_link mux_tag
   proto="$(jq -r '.protocol' "$f")"
   h="$(uri_host "$(jq -r '.server' "$f")")"
   case "$proto" in
@@ -1739,8 +1739,9 @@ print_link() {
       ;;
     *) echo "（未知协议 $proto，无法生成分享链接）" ;;
   esac
-  if node_mux_enabled "$(jq -r '.tag // empty' "$f" 2>/dev/null || true)"; then
-    echo "多路复用：已启用（sing-box / NekoBox 客户端需在出站加入 multiplex；$(self_cmd) mux client $(jq -r '.tag' "$f") 输出客户端 JSON）"
+  mux_tag="$(jq -r '.tag // empty' "$f" 2>/dev/null || true)"
+  if [[ -n "$mux_tag" ]] && node_mux_enabled "$mux_tag"; then
+    echo "多路复用：已启用（sing-box / NekoBox 客户端需在出站加入 multiplex；$(self_cmd) mux client $mux_tag 输出客户端 JSON）"
   fi
 }
 print_client_payload() {
@@ -2221,7 +2222,9 @@ add_reality() {
   sid="$(random_hex 8)"
   obj="$(jq -n --arg tag "$tag" --argjson port "$port" --arg uuid "$uuid" --arg sni "$sni" --arg priv "$priv" --arg sid "$sid" \
     '{type:"vless",tag:$tag,listen:"::",listen_port:$port,tcp_fast_open:true,users:[{uuid:$uuid,flow:"xtls-rprx-vision"}],tls:{enabled:true,server_name:$sni,reality:{enabled:true,handshake:{server:$sni,server_port:443},private_key:$priv,short_id:[$sid]}}}')"
-  opt_bool mux mux-padding && echo "提示：VLESS + Reality + Vision 与 multiplex 互斥，本节点不添加 multiplex（tcp_fast_open 已打开）。"
+  if opt_bool mux mux-padding; then
+    echo "提示：VLESS + Reality + Vision 与 multiplex 互斥，本节点不添加 multiplex（tcp_fast_open 已打开）。"
+  fi
   apply_json "$obj"
   save_node "$tag" "$(jq -n --arg tag "$tag" --arg uuid "$uuid" --arg host "$host" --argjson port "$port" --arg sni "$sni" --arg pub "$pub" --arg sid "$sid" --argjson fps "$(fps_json "$fps")" \
     '{protocol:"VLESS + Reality",tag:$tag,server:$host,port:$port,uuid:$uuid,flow:"xtls-rprx-vision",security:"reality",sni:$sni,public_key:$pub,short_id:$sid,fps:$fps}')"
@@ -2768,7 +2771,7 @@ tg_maybe_autopush() {
   # 新节点创建后，按配置自动推送该节点链接（失败不影响节点添加）；--tg-push 可临时强制推送一次
   local tag="$1" content force=0
   [[ -z "${TG_SUPPRESS_AUTOPUSH:-}" ]] || return 0
-  opt_bool tg-push && force=1
+  if opt_bool tg-push; then force=1; fi
   if ! tg_load >/dev/null 2>&1; then
     (( force )) && echo "提示：--tg-push 需要先配置机器人（$(self_cmd) tg config）。" >&2
     return 0
@@ -4563,7 +4566,7 @@ mux_obj_opt() {
   # 命令行给了 --mux / --mux-padding 时，把 multiplex 加进入站对象；padding 由 --mux-padding 决定
   local obj="$1" pad=false
   if opt_bool mux mux-padding; then
-    opt_bool mux-padding && pad=true
+    if opt_bool mux-padding; then pad=true; fi
     jq --argjson pad "$pad" '. + {multiplex:{enabled:true,padding:$pad}}' <<<"$obj"
   else
     printf '%s' "$obj"
@@ -4604,17 +4607,17 @@ cmd_mux_status() {
 }
 cmd_mux_set() {
   local mode="$1" sel="${2:-all}" tag arr chosen=() tags=() pad=false
-  while IFS= read -r tag; do [[ -n "$tag" ]] && tags+=("$tag"); done < <(mux_eligible_tags)
+  while IFS= read -r tag; do if [[ -n "$tag" ]]; then tags+=("$tag"); fi; done < <(mux_eligible_tags)
   ((${#tags[@]})) || { echo "当前没有适用多路复用的入站（$MUX_PROTO_HINT）。"; return 0; }
   if [[ "$sel" == all || -z "$sel" ]]; then
     chosen=("${tags[@]}")
   else
-    for tag in "${tags[@]}"; do [[ "$tag" == "$sel" ]] && chosen+=("$tag"); done
+    for tag in "${tags[@]}"; do if [[ "$tag" == "$sel" ]]; then chosen+=("$tag"); fi; done
     ((${#chosen[@]})) || { echo "节点“$sel”不适用多路复用（只支持 $MUX_PROTO_HINT；Reality+Vision / QUIC / AnyTLS / Argo 不在其中）。可用节点："; printf '  %s\n' "${tags[@]}"; return 0; }
   fi
   arr="$(printf '%s\n' "${chosen[@]}" | jq -R . | jq -s .)"
   if [[ "$mode" == on ]]; then
-    opt_bool mux-padding && pad=true
+    if opt_bool mux-padding; then pad=true; fi
     commit_jq --argjson tags "$arr" --argjson pad "$pad" '
       .inbounds |= map(
         if ((.tag as $t | $tags | index($t)) != null) then
@@ -4682,11 +4685,11 @@ mux_menu() {
     case "${choice:-0}" in
       1) cmd_mux_status ;;
       2) cmd_mux_set on all ;;
-      3) cmd_mux_status; prompt tag "要启用 mux 的节点名称" ""; [[ -n "$tag" ]] && cmd_mux_set on "$tag" ;;
+      3) cmd_mux_status; prompt tag "要启用 mux 的节点名称" ""; if [[ -n "$tag" ]]; then cmd_mux_set on "$tag"; fi ;;
       4) cmd_mux_set off all ;;
       5) echo "1) padding 开（客户端必须也开）  2) padding 关"; read -r -p "选择 [1-2]: " choice || choice=2
          case "${choice:-2}" in 1) cmd_mux_padding on ;; 2) cmd_mux_padding off ;; *) echo "无效选项" ;; esac ;;
-      6) cmd_mux_status; prompt tag "节点名称" ""; [[ -n "$tag" ]] && cmd_mux_client "$tag" ;;
+      6) cmd_mux_status; prompt tag "节点名称" ""; if [[ -n "$tag" ]]; then cmd_mux_client "$tag"; fi ;;
       0) return 0 ;;
       *) echo "无效选项" ;;
     esac
