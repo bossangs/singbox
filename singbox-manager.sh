@@ -13,7 +13,7 @@ set -Eeuo pipefail
 umask 077
 trap 'echo "脚本异常退出（第 ${LINENO} 行：${BASH_COMMAND}，退出码 $?）" >&2' ERR
 
-SCRIPT_VERSION="2026.12.03.04"
+SCRIPT_VERSION="2026.12.03.05"
 MARK="# @bossangs-singbox-manager"
 XRAY_MARK="# @bossangs-singbox-xray"
 XRAY_USER="singbox-xray"
@@ -1097,10 +1097,10 @@ cert_self_signed() {
 }
 setup_tls() {
   # $1：节点名。确定证书域名与证书文件，结果写 TLS_HOST / TLS_CERT / TLS_KEY / TLS_INS
-  # --domain/--sni 指定证书域名；--cert/--key 使用已有证书；--self-signed 强制自签
+  # --domain / --tls-host / --sni 指定证书域名；--cert/--key 使用已有证书；--self-signed 强制自签
   local tag="$1" def host cert key choice
   def="$(public_host)"
-  host="$(optv domain tls-host cert-host)"
+  host="$(optv domain tls-host cert-host sni)"
   if [[ -z "$host" ]]; then
     if (( NONINT )); then host="$def"; else prompt host "证书中的域名或服务器 IP（自签证书时客户端将使用 insecure）" "$def"; fi
   fi
@@ -5173,7 +5173,7 @@ singbox-manager ${SCRIPT_VERSION}
   --method <加密方式>            Shadowsocks 加密方式
   --mux                          添加 VMess / VLESS + TLS / Trojan / Shadowsocks 时顺便启用多路复用（需客户端支持）
   --mux-padding                  multiplex padding（需客户端也开启；默认关闭）
-  --domain / --tls-host <域名>   TLS 证书的域名或 IP（Trojan / Hysteria2 / TUIC / AnyTLS / Argo 命名隧道）
+  --domain / --tls-host / --sni <域名>  TLS 证书的域名或 IP（Trojan / VLESS + TLS / Hysteria2 / TUIC / AnyTLS / Argo 命名隧道）
   --self-signed                  强制使用自签证书（默认就是自签）
   --cert <cert.pem> --key <key.pem>  使用已有证书（例如 acme.sh / Let's Encrypt）
   --proto <vmess|vless>          Argo 节点的 WebSocket 协议

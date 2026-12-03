@@ -203,12 +203,13 @@ sb add tuic --port 9443 -y
 sb add anytls --port 10443 --fps chrome,firefox -y
 sb add ss --port 11443 --method aes-256-gcm -y
 sb add vmess --port 10086 -y
+sb add vless --port 443 --mux --domain vps.example.com -y
 sb add argo --proto vmess --quick -y
 sb add argo --proto vless --token <TOKEN> --domain argo.example.com -y
 sb install -y
 ```
 
-`sb add <协议>` 的协议名可以用 `reality`、`hy2`、`tuic`、`anytls`、`trojan`、`ss`、`vmess`、`argo`，也支持 `tg` 和 `xray`。`sb add` 不带协议时会打开原来的选择列表。
+`sb add <协议>` 的协议名可以用 `reality`、`vless`、`hy2`、`tuic`、`anytls`、`trojan`、`ss`、`vmess`、`argo`，也支持 `tg` 和 `xray`。`sb add` 不带协议时会打开原来的选择列表。注意 `vless` 是菜单 35 的 sing-box VLESS + TLS；Xray 的 VLESS + TLS 仍是 `xray` / `vless-tls`（保持旧用法不变）。
 
 | 选项 | 作用 |
 | --- | --- |
@@ -218,7 +219,7 @@ sb install -y
 | `--sni 域名` / `--sni auto` | Reality 的 SNI；`auto` 先按出口地区扫描，再自动用最快的那个 |
 | `--fps chrome,firefox` / `--fps all` | 客户端 TLS 指纹（Reality / AnyTLS） |
 | `--method aes-256-gcm` | Shadowsocks 加密方式 |
-| `--domain 域名` | TLS 协议的证书域名/IP（Trojan、Hysteria2、TUIC、AnyTLS）或 Argo 命名隧道的公网域名 |
+| `--domain 域名` / `--tls-host` / `--sni` | TLS 协议的证书域名/IP（Trojan、VLESS + TLS、Hysteria2、TUIC、AnyTLS）或 Argo 命名隧道的公网域名；Reality 节点的 `--sni` 仍是握手域名 |
 | `--self-signed` | 显式指定用自签证书（默认行为） |
 | `--cert cert.pem --key privkey.pem` | 用已有证书（例如 acme.sh / Let's Encrypt），此时分享链接不带 `insecure` |
 | `--proto vmess` / `--proto vless` | Argo 节点本机入站用哪种 WebSocket 协议 |
@@ -612,7 +613,7 @@ sb tg disable     # 停止并移除服务文件与开机自启
 
 管理菜单选 **35**，或运行 `sb add vless` / `sb vless`。它创建的是标准 sing-box `type: "vless"` 入站：TCP + TLS，`users[].uuid` 里 **没有** `flow`，也就是不带 `xtls-rprx-vision`。正因为不带 Vision，这个节点可以开 sing-box 多路复用，与菜单 1 / `sb add reality` 的 Reality + Vision 节点互补：
 
-- 入站字段：`tcp_fast_open: true`、`users: [{uuid}]`、`tls: {enabled: true, certificate_path, key_path}`，默认每个节点一份独立自签证书（也可用 `--cert` / `--key` 指已有证书）。
+- 入站字段：`tcp_fast_open: true`、`users: [{uuid}]`、`tls: {enabled: true, certificate_path, key_path}`，默认每个节点一份独立自签证书（可用 `--domain` / `--tls-host` / `--sni` 指定证书域名；也可用 `--cert` / `--key` 指已有证书）。
 - 添加时可以顺手开 mux：`sb add vless -y --tag vless-1 --port 443 --mux`（加 `--mux-padding` 则同时开 padding）。不加时也能之后用 `sb mux on vless-1` 或 `sb mux on all` 开。
 - 分享链接是标准 VLESS URI：`vless://<uuid>@<服务器>:<端口>?encryption=none&security=tls&sni=<域名>&type=tcp#<节点名>`；自签证书时多一个 `allowInsecure=1`，兼容 NekoBox / v2rayNG 等常见客户端。它也会出现在 `sb links`、Telegram 推送，以及按客户端分组的 Base64 内容里（v2rayNG 与 NekoBox / sing-box 两组）。
 - 客户端要开 mux 时用 `sb mux client <节点名>` 拿 sing-box 出站 JSON；Xray / v2rayNG 请关掉客户端自己的 mux（与 sing-box mux 不兼容）。
