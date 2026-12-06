@@ -13,7 +13,7 @@ set -Eeuo pipefail
 umask 077
 trap 'echo "脚本异常退出（第 ${LINENO} 行：${BASH_COMMAND}，退出码 $?）" >&2' ERR
 
-SCRIPT_VERSION="2026.12.06.01"
+SCRIPT_VERSION="2026.12.06.02"
 MARK="# @bossangs-singbox-manager"
 XRAY_MARK="# @bossangs-singbox-xray"
 XRAY_USER="singbox-xray"
@@ -172,7 +172,7 @@ valid_tag() {
 declare -A OPTS=()
 PARGS=()
 NONINT=0
-BOOL_OPTS=" yes non-interactive self-signed auto quick json help auto-push tg-push mux mux-padding "
+BOOL_OPTS=" yes non-interactive self-signed auto quick json help auto-push tg-push mux mux-padding no-bbr client-bandwidth "
 optv() {
   # 依次取第一个非空的选项值，没有时输出空（始终返回 0，避免 set -e 误退出）
   local x
@@ -2210,6 +2210,28 @@ cmd_scan_sni() {
   fi
 }
 
+reality_suggest_sni() {
+  # 仅交互模式调用：SNI 保持默认 www.bing.com 时，建议按本机出口地区扫描，改用握手最快且通过验证的域名
+  # $1：变量名；扫描失败或用户拒绝时保持原值（-y / --sni 指定时不会走到这里）
+  local __var="$1" ans
+  echo "提示：Reality 服务端处理每个新连接都要和 SNI 目标站握手，目标站离本机越近，首包延迟越低。"
+  read -r -p "是否按本机出口地区扫描，并改用最快的已验证 SNI？[Y/n]: " ans || ans=n
+  case "${ans,,}" in n|no) echo "保持 www.bing.com。"; return 0 ;; esac
+  if ! ( sni_need_openssl ) 2>/dev/null; then
+    echo "本机 openssl 不支持 TLS 1.3 / X25519 验证，跳过扫描，保持 www.bing.com。"
+    return 0
+  fi
+  OPTS[category]=""; OPTS[file]=""; OPTS[list]=""
+  sni_run || true
+  sni_save_cache
+  if [[ -n "$SNI_BEST" ]]; then
+    printf -v "$__var" '%s' "$SNI_BEST"
+    echo "已改用最快的已验证 SNI：$SNI_BEST"
+  else
+    echo "扫描没有找到通过全部验证的域名，保持 www.bing.com。"
+  fi
+}
+
 # ---------- 添加节点 ----------
 add_reality() {
   local tag port sni uuid keys priv pub sid obj host fps
@@ -2219,7 +2241,12 @@ add_reality() {
   ask_port port "TCP 端口" "$(free_port 443 tcp)" tcp
   sni="$(optv sni)"
   if [[ -z "$sni" ]]; then
-    if (( NONINT )); then sni="www.bing.com"; else sni_interactive sni; fi
+    if (( NONINT )); then sni="www.bing.com"; else
+      SNI_ROWS=()
+      sni_interactive sni
+      # 交互模式下仍是默认 www.bing.com（且没有做过扫描）时，建议扫描并改用最快的已验证 SNI
+      if [[ "$sni" == www.bing.com ]] && (( ${#SNI_ROWS[@]} == 0 )); then reality_suggest_sni sni; fi
+    fi
   elif [[ "$sni" == auto || "$sni" == scan ]]; then
     sni="$(sni_auto_pick)"
   fi
@@ -2236,7 +2263,7 @@ add_reality() {
   [[ -n "$priv" && -n "$pub" ]] || die "无法解析 sing-box reality-keypair 输出"
   sid="$(random_hex 8)"
   obj="$(jq -n --arg tag "$tag" --argjson port "$port" --arg uuid "$uuid" --arg sni "$sni" --arg priv "$priv" --arg sid "$sid" \
-    '{type:"vless",tag:$tag,listen:"::",listen_port:$port,tcp_fast_open:true,users:[{uuid:$uuid,flow:"xtls-rprx-vision"}],tls:{enabled:true,server_name:$sni,reality:{enabled:true,handshake:{server:$sni,server_port:443},private_key:$priv,short_id:[$sid]}}}')"
+    '{type:"vless",tag:$tag,listen:"::",listen_port:$port,tcp_fast_open:true,tcp_multi_path:false,users:[{uuid:$uuid,flow:"xtls-rprx-vision"}],tls:{enabled:true,server_name:$sni,reality:{enabled:true,handshake:{server:$sni,server_port:443},private_key:$priv,short_id:[$sid]}}}')"
   if opt_bool mux mux-padding; then
     echo "提示：VLESS + Reality + Vision 与 multiplex 互斥，本节点不添加 multiplex（tcp_fast_open 已打开）。"
   fi
@@ -2253,7 +2280,7 @@ add_vmess() {
   host="$(public_host)"
   uuid="$(new_uuid)"
   obj="$(jq -n --arg tag "$tag" --argjson port "$port" --arg uuid "$uuid" \
-    '{type:"vmess",tag:$tag,listen:"::",listen_port:$port,tcp_fast_open:true,users:[{name:$tag,uuid:$uuid,alterId:0}]}')"
+    '{type:"vmess",tag:$tag,listen:"::",listen_port:$port,tcp_fast_open:true,tcp_multi_path:false,users:[{name:$tag,uuid:$uuid,alterId:0}]}')"
   obj="$(mux_obj_opt "$obj")"
   apply_json "$obj"
   save_node "$tag" "$(jq -n --arg tag "$tag" --arg host "$host" --argjson port "$port" --arg uuid "$uuid" \
@@ -2261,15 +2288,52 @@ add_vmess() {
   add_mux_hint "$tag" "$obj"
   echo "防火墙：请在系统防火墙和云安全组放行 TCP $port。"
 }
+sb_version_ge() {
+  # 当前 sing-box 内核版本 >= $1 时返回 0（读不到版本时返回 1，调用方按旧内核处理）
+  local cur
+  cur="$("$SB" version 2>/dev/null | awk 'NR==1{print $3}')" || true
+  cur="${cur%%-*}"
+  [[ "$cur" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 1
+  [[ "$(printf '%s\n%s\n' "$1" "$cur" | sort -V | head -n1)" == "$1" ]]
+}
+hy2_check_bw() {
+  # 在创建证书和节点之前校验 --up-mbps / --down-mbps（在当前 shell 里 die，不在命令替换里）
+  local up down
+  up="$(optv up-mbps)"; down="$(optv down-mbps)"
+  [[ -z "$up" || "$up" =~ ^[1-9][0-9]{0,5}$ ]] || die "--up-mbps 必须是正整数（Mbps）"
+  [[ -z "$down" || "$down" =~ ^[1-9][0-9]{0,5}$ ]] || die "--down-mbps 必须是正整数（Mbps）"
+  return 0
+}
+hy2_bw_json() {
+  # Hysteria2 低延迟默认：未给 --up-mbps / --down-mbps 时写 ignore_client_bandwidth=true，
+  # 让客户端统一用 BBR（按带宽和 RTT 控速，排队少、抖动小），不用按声明带宽硬发的 Brutal。
+  # 给了带宽时只写服务端带宽上限；--client-bandwidth 保持旧行为（尊重客户端自己的带宽设置）。
+  local up down
+  up="$(optv up-mbps)"; down="$(optv down-mbps)"
+  if [[ -n "$up$down" ]]; then
+    jq -nc --arg up "$up" --arg down "$down" \
+      '(if $up != "" then {up_mbps: ($up | tonumber)} else {} end) + (if $down != "" then {down_mbps: ($down | tonumber)} else {} end)'
+    echo "Hysteria2 服务端带宽：上行 ${up:-不限} Mbps / 下行 ${down:-不限} Mbps。" >&2
+  elif opt_bool client-bandwidth; then
+    echo '{}'
+  elif sb_version_ge 1.11; then
+    echo '{"ignore_client_bandwidth":true}'
+    echo "Hysteria2 低延迟默认：ignore_client_bandwidth=true（客户端统一用 BBR 拥塞控制，减少排队和抖动）；如需客户端 Brutal 硬发，添加时加 --client-bandwidth。" >&2
+  else
+    echo '{}'
+  fi
+}
 add_hy2() {
-  local tag port password obj host
+  local tag port password obj host bw
+  hy2_check_bw
   ask_tag tag hy2
   ask_port port "UDP 端口" "$(free_port 8443 udp)" udp
   host="$(public_host)"
   setup_tls "$tag"
+  bw="$(hy2_bw_json)"
   password="$(openssl rand -base64 24 | tr -d '=+/' | cut -c1-32)"
-  obj="$(jq -n --arg tag "$tag" --argjson port "$port" --arg password "$password" --arg cert "$TLS_CERT" --arg key "$TLS_KEY" \
-    '{type:"hysteria2",tag:$tag,listen:"::",listen_port:$port,users:[{password:$password}],tls:{enabled:true,certificate_path:$cert,key_path:$key}}')"
+  obj="$(jq -n --arg tag "$tag" --argjson port "$port" --arg password "$password" --arg cert "$TLS_CERT" --arg key "$TLS_KEY" --argjson bw "$bw" \
+    '{type:"hysteria2",tag:$tag,listen:"::",listen_port:$port,users:[{password:$password}],tls:{enabled:true,certificate_path:$cert,key_path:$key}} + $bw')"
   apply_json "$obj"
   save_node "$tag" "$(jq -n --arg tag "$tag" --arg host "$host" --argjson port "$port" --arg password "$password" --arg sni "$TLS_HOST" --argjson ins "$TLS_INS" \
     '{protocol:"Hysteria2",tag:$tag,server:$host,port:$port,password:$password,sni:$sni,insecure:$ins}')"
@@ -2299,7 +2363,7 @@ add_anytls() {
   choose_fps fps chrome
   password="$(openssl rand -hex 24)"
   obj="$(jq -n --arg tag "$tag" --argjson port "$port" --arg password "$password" --arg cert "$TLS_CERT" --arg key "$TLS_KEY" \
-    '{type:"anytls",tag:$tag,listen:"::",listen_port:$port,tcp_fast_open:true,users:[{name:"user",password:$password}],tls:{enabled:true,certificate_path:$cert,key_path:$key}}')"
+    '{type:"anytls",tag:$tag,listen:"::",listen_port:$port,tcp_fast_open:true,tcp_multi_path:false,users:[{name:"user",password:$password}],tls:{enabled:true,certificate_path:$cert,key_path:$key}}')"
   apply_json "$obj"
   save_node "$tag" "$(jq -n --arg tag "$tag" --arg host "$host" --argjson port "$port" --arg password "$password" --arg sni "$TLS_HOST" --argjson ins "$TLS_INS" --argjson fps "$(fps_json "$fps")" \
     '{protocol:"AnyTLS",tag:$tag,server:$host,port:$port,password:$password,sni:$sni,insecure:$ins,fps:$fps}')"
@@ -2321,7 +2385,7 @@ add_ss() {
     *) password="$(openssl rand -hex 24)" ;;
   esac
   obj="$(jq -n --arg tag "$tag" --argjson port "$port" --arg method "$method" --arg password "$password" \
-    '{type:"shadowsocks",tag:$tag,listen:"::",listen_port:$port,tcp_fast_open:true,method:$method,password:$password}')"
+    '{type:"shadowsocks",tag:$tag,listen:"::",listen_port:$port,tcp_fast_open:true,tcp_multi_path:false,method:$method,password:$password}')"
   obj="$(mux_obj_opt "$obj")"
   apply_json "$obj"
   save_node "$tag" "$(jq -n --arg tag "$tag" --arg host "$host" --argjson port "$port" --arg method "$method" --arg password "$password" \
@@ -2338,7 +2402,7 @@ add_trojan() {
   setup_tls "$tag"
   password="$(openssl rand -base64 24 | tr -d '=+/' | cut -c1-32)"
   obj="$(jq -n --arg tag "$tag" --argjson port "$port" --arg pw "$password" --arg cert "$TLS_CERT" --arg key "$TLS_KEY" \
-    '{type:"trojan",tag:$tag,listen:"::",listen_port:$port,tcp_fast_open:true,users:[{name:"user",password:$pw}],tls:{enabled:true,certificate_path:$cert,key_path:$key}}')"
+    '{type:"trojan",tag:$tag,listen:"::",listen_port:$port,tcp_fast_open:true,tcp_multi_path:false,users:[{name:"user",password:$pw}],tls:{enabled:true,certificate_path:$cert,key_path:$key}}')"
   obj="$(mux_obj_opt "$obj")"
   apply_json "$obj"
   save_node "$tag" "$(jq -n --arg tag "$tag" --arg host "$host" --argjson port "$port" --arg pw "$password" --arg sni "$TLS_HOST" --argjson ins "$TLS_INS" \
@@ -2357,7 +2421,7 @@ add_vless() {
   setup_tls "$tag"
   uuid="$(new_uuid)"
   obj="$(jq -n --arg tag "$tag" --argjson port "$port" --arg uuid "$uuid" --arg cert "$TLS_CERT" --arg key "$TLS_KEY" \
-    '{type:"vless",tag:$tag,listen:"::",listen_port:$port,tcp_fast_open:true,users:[{uuid:$uuid}],tls:{enabled:true,certificate_path:$cert,key_path:$key}}')"
+    '{type:"vless",tag:$tag,listen:"::",listen_port:$port,tcp_fast_open:true,tcp_multi_path:false,users:[{uuid:$uuid}],tls:{enabled:true,certificate_path:$cert,key_path:$key}}')"
   obj="$(mux_obj_opt "$obj")"
   apply_json "$obj"
   save_node "$tag" "$(jq -n --arg tag "$tag" --arg host "$host" --argjson port "$port" --arg uuid "$uuid" --arg sni "$TLS_HOST" --argjson ins "$TLS_INS" \
@@ -2563,11 +2627,11 @@ add_argo() {
   uuid="$(new_uuid)"
   if [[ "$proto" == vmess ]]; then
     obj="$(jq -n --arg tag "$tag" --argjson port "$port" --arg uuid "$uuid" --arg path "$path" \
-      '{type:"vmess",tag:$tag,listen:"127.0.0.1",listen_port:$port,users:[{name:$tag,uuid:$uuid,alterId:0}],transport:{type:"ws",path:$path}}')"
+      '{type:"vmess",tag:$tag,listen:"127.0.0.1",listen_port:$port,tcp_fast_open:true,tcp_multi_path:false,users:[{name:$tag,uuid:$uuid,alterId:0}],transport:{type:"ws",path:$path}}')"
     label="VMess + WS (Argo)"
   else
     obj="$(jq -n --arg tag "$tag" --argjson port "$port" --arg uuid "$uuid" --arg path "$path" \
-      '{type:"vless",tag:$tag,listen:"127.0.0.1",listen_port:$port,users:[{name:$tag,uuid:$uuid}],transport:{type:"ws",path:$path}}')"
+      '{type:"vless",tag:$tag,listen:"127.0.0.1",listen_port:$port,tcp_fast_open:true,tcp_multi_path:false,users:[{name:$tag,uuid:$uuid}],transport:{type:"ws",path:$path}}')"
     label="VLESS + WS (Argo)"
   fi
   mkdir -p "$ARGO_DIR"
@@ -3254,7 +3318,7 @@ add_telegram_socks() {
   username="$(openssl rand -hex 6)"
   password="$(openssl rand -hex 18)"
   obj="$(jq -n --arg tag "$tag" --argjson port "$port" --arg username "$username" --arg password "$password" \
-    '{type:"socks",tag:$tag,listen:"::",listen_port:$port,users:[{username:$username,password:$password}]}')"
+    '{type:"socks",tag:$tag,listen:"::",listen_port:$port,tcp_fast_open:true,tcp_multi_path:false,users:[{username:$username,password:$password}]}')"
   apply_json "$obj"
   save_node "$tag" "$(jq -n --arg tag "$tag" --arg host "$host" --argjson port "$port" --arg username "$username" --arg password "$password" \
     '{protocol:"Telegram SOCKS5",tag:$tag,server:$host,port:$port,username:$username,password:$password}')"
@@ -3577,7 +3641,8 @@ forward_add() {
     both) check_port "$port" tcp; port_free "$port" udp || die "端口 $port/udp 已被占用" ;;
   esac
   obj="$(jq -n --arg tag "$tag" --argjson port "$port" --arg h "$thost" --argjson tp "$tport" --arg net "$net" \
-    '{type:"direct", tag:$tag, listen:"::", listen_port:$port, override_address:$h, override_port:$tp} + (if $net == "both" then {} else {network:$net} end)')"
+    '{type:"direct", tag:$tag, listen:"::", listen_port:$port, override_address:$h, override_port:$tp} + (if $net == "both" then {} else {network:$net} end)
+    + (if $net == "udp" then {} else {tcp_fast_open:true, tcp_multi_path:false} end)')"
   RELAY_OUT=""; RULE_TO="direct"
   apply_json "$obj"
   RULE_TO=""
@@ -4510,11 +4575,8 @@ cmd_bbr_status() {
   echo "默认队列规则未由管理器修改。"
   echo "若使用菜单 22 写入的配置，队列规则为 fq（/etc/sysctl.d/99-custom.conf）。"
 }
-cmd_bbr_apply() {
-  local conf="/etc/sysctl.d/99-custom.conf"
-  need_root
-  mkdir -p /etc/sysctl.d
-  cat >"$conf" <<'EOF'
+bbr_custom_conf_text() {
+  cat <<'EOF'
 fs.file-max = 6815744
 net.ipv4.tcp_no_metrics_save=1
 net.ipv4.tcp_mtu_probing=1
@@ -4543,6 +4605,12 @@ net.ipv4.tcp_congestion_control=bbr
 net.ipv6.conf.all.forwarding=1
 net.ipv6.conf.default.forwarding=1
 EOF
+}
+cmd_bbr_apply() {
+  local conf="/etc/sysctl.d/99-custom.conf"
+  need_root
+  mkdir -p /etc/sysctl.d
+  bbr_custom_conf_text >"$conf"
   chmod 644 "$conf"
   if ! sysctl --system; then
     sysctl -p "$conf" || die "执行 sysctl 应用配置失败"
@@ -4732,6 +4800,59 @@ cmd_bbr_tfo() {
     return 0
   fi
   tfo_apply_tags "$found"
+}
+bbr_container_kind() {
+  # 输出容器类型（openvz / lxc / docker 等）；不是容器时输出空。容器里多数 net.core.* 不能写，sysctl 会报错
+  local v=""
+  if have systemd-detect-virt; then
+    v="$(systemd-detect-virt --container 2>/dev/null || true)"
+    [[ "$v" == none ]] && v=""
+  fi
+  if [[ -z "$v" ]]; then
+    if [[ -d /proc/vz && ! -d /proc/bc ]]; then v=openvz
+    elif grep -qs '/lxc/' /proc/1/cgroup || grep -qsx lxc /run/systemd/container; then v=lxc
+    elif [[ -f /.dockerenv || -f /run/.containerenv ]]; then v=docker
+    fi
+  fi
+  printf '%s' "$v"
+}
+install_auto_bbr() {
+  # install 时自动执行 sb bbr 的内核调优（BBR + fq + TCP Fast Open 等，降低排队延迟和握手延迟）
+  # 以下情况干净跳过、不影响安装：--no-bbr、容器（OpenVZ/LXC 等）、/proc/sys 只读、内核没有 bbr、
+  # 已有内容不同的 /etc/sysctl.d/99-custom.conf（可能是你或其他脚本的配置，不覆盖）
+  local conf="/etc/sysctl.d/99-custom.conf" kind existed=0
+  if opt_bool no-bbr; then echo "已按 --no-bbr 跳过 BBR / sysctl 调优（之后可运行 $(self_cmd) bbr）。"; return 0; fi
+  kind="$(bbr_container_kind)"
+  if [[ -n "$kind" ]]; then
+    echo "检测到容器环境（$kind），内核参数通常由宿主机控制，已跳过 BBR / sysctl 调优。"
+    return 0
+  fi
+  if [[ ! -r "$BBR_AVAILABLE_FILE" || ! -w "$BBR_CC_FILE" ]]; then
+    echo "内核 TCP 拥塞控制参数不可写（/proc/sys 只读或不存在），已跳过 BBR / sysctl 调优。"
+    return 0
+  fi
+  if ! grep -qw bbr "$BBR_AVAILABLE_FILE"; then
+    { have modprobe && modprobe tcp_bbr >/dev/null 2>&1; } || true
+    if ! grep -qw bbr "$BBR_AVAILABLE_FILE"; then
+      echo "当前内核没有 bbr 拥塞控制算法（已注册：$(cat "$BBR_AVAILABLE_FILE")），已跳过 BBR / sysctl 调优。"
+      return 0
+    fi
+  fi
+  if [[ -e "$conf" || -L "$conf" ]]; then
+    existed=1
+    if [[ -L "$conf" ]] || ! cmp -s "$conf" <(bbr_custom_conf_text); then
+      echo "已存在内容不同的 $conf（可能是你或其他脚本的配置），为避免覆盖，已跳过自动调优；确认可以覆盖后运行 $(self_cmd) bbr。"
+      return 0
+    fi
+  fi
+  echo "正在应用 TCP BBR + fq + TCP Fast Open 等低延迟内核参数（不需要可在 install 时加 --no-bbr）……"
+  if ( cmd_bbr_apply ) >/dev/null; then
+    echo "已应用：拥塞控制 $(cat "$BBR_CC_FILE" 2>/dev/null || echo 未知)，队列规则 $(sysctl -n net.core.default_qdisc 2>/dev/null || echo 未知)，TCP Fast Open $(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null || echo 未知)（配置：$conf）。"
+  else
+    (( existed )) || rm -f -- "$conf"
+    echo "提示：BBR / sysctl 调优没有完全生效，已跳过（安装继续）；可稍后手动运行 $(self_cmd) bbr 查看报错。"
+  fi
+  return 0
 }
 cmd_bbr_reset() {
   local previous saved_init available current answer
@@ -5301,7 +5422,7 @@ singbox-manager ${SCRIPT_VERSION}
 用法：$(self_cmd) [命令]
 
   （不带命令）     打开管理菜单
-  install          Linux 安装管理器；FreeBSD 使用 pkg 安装 sing-box（管理菜单仍不支持）
+  install          Linux 安装管理器（默认自动应用 bbr 低延迟内核参数，--no-bbr 跳过）；FreeBSD 使用 pkg 安装 sing-box（管理菜单仍不支持）
   menu             打开管理菜单
   5|ss|add-ss      直接添加 Shadowsocks 节点（安装后也可运行 sb5）
   tg               添加 Telegram SOCKS5 代理节点（不支持 MTProto）
@@ -5348,7 +5469,10 @@ singbox-manager ${SCRIPT_VERSION}
   -y, --yes, --non-interactive   不提问，没给的参数用默认值
   --tag / --name <名称>          节点名称（默认自动生成，如 reality-1）
   --port <端口>                  端口（默认自动选空闲端口）
-  --sni <域名|auto>              Reality SNI；auto = 按出口地区扫描后自动选最快的
+  --sni <域名|auto>              Reality SNI；auto = 按出口地区扫描后自动选最快的（-y 且不给 --sni 时固定用 www.bing.com）
+  --up-mbps / --down-mbps <N>    Hysteria2 服务端带宽上限（不给时默认 ignore_client_bandwidth，客户端用 BBR）
+  --client-bandwidth             Hysteria2 尊重客户端自己声明的带宽（旧行为，Brutal 拥塞控制）
+  --no-bbr                       install 时不自动应用 BBR / sysctl 调优
   --fps <chrome,firefox|all>     客户端 TLS 指纹（Reality / AnyTLS）
   --method <加密方式>            Shadowsocks 加密方式
   --mux                          添加 VMess / VLESS + TLS / Trojan / Shadowsocks 时顺便启用多路复用（需客户端支持）
@@ -5547,6 +5671,7 @@ TXT
       init_config
       check_config
       reload_service
+      install_auto_bbr
       install_shortcut
       if shortcut_is_ours; then
         echo "安装完成。输入 sb 打开管理菜单。"

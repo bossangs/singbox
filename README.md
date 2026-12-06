@@ -58,6 +58,7 @@ sb
   - 如果 `/usr/bin/sing-box` 已经存在（例如你自己从官方压缩包装好的），就直接使用它，只创建配置、服务和快捷命令
 - 生成初始配置 `/etc/sing-box/config.json`；如果官方安装包带了示例节点，会先备份再移除（见“注意事项”）
 - 校验配置，设置开机自启并启动 `sing-box` 服务（Debian / Ubuntu / AlmaLinux 用 systemd，Alpine 用 OpenRC）
+- 自动应用与 `sb bbr` 相同的低延迟内核参数（BBR + fq + TCP Fast Open 等，见“服务器 TCP BBR”）；内核没有 `bbr`、OpenVZ / LXC 等容器、`/proc/sys` 只读，或已有内容不同的 `/etc/sysctl.d/99-custom.conf` 时自动跳过，不影响安装。不需要时用 `./singbox-manager.sh install --no-bbr`
 - 创建快捷命令 `sb`（`/usr/local/bin/sb`），并创建直接添加 Shadowsocks 的 `sb5`（`/usr/local/bin/sb5`）；若 `sb5` 已被其他文件或命令占用，不会覆盖
 
 ## 支持的协议
@@ -216,7 +217,10 @@ sb install -y
 | `-y` / `--yes` / `--non-interactive` | 完全不提问，未给的参数用默认值 |
 | `--tag` / `--name 名称` | 节点名（默认自动生成，如 `reality-1`） |
 | `--port 端口` | 端口（默认自动选一个空闲端口） |
-| `--sni 域名` / `--sni auto` | Reality 的 SNI；`auto` 先按出口地区扫描，再自动用最快的那个 |
+| `--sni 域名` / `--sni auto` | Reality 的 SNI；`auto` 先按出口地区扫描，再自动用最快的那个；`-y` 且不给 `--sni` 时固定用 `www.bing.com`，不扫描 |
+| `--up-mbps N` / `--down-mbps N` | Hysteria2 服务端带宽上限（Mbps），只在你给出时写入；不给时默认 `ignore_client_bandwidth`（客户端统一用 BBR） |
+| `--client-bandwidth` | Hysteria2 保持旧行为：尊重客户端自己声明的带宽（Brutal 拥塞控制） |
+| `--no-bbr` | `install` 时不自动应用 BBR / sysctl 调优 |
 | `--fps chrome,firefox` / `--fps all` | 客户端 TLS 指纹（Reality / AnyTLS） |
 | `--method aes-256-gcm` | Shadowsocks 加密方式 |
 | `--domain 域名` / `--tls-host` / `--sni` | TLS 协议的证书域名/IP（Trojan、VLESS + TLS、Hysteria2、TUIC、AnyTLS）或 Argo 命名隧道的公网域名；Reality 节点的 `--sni` 仍是握手域名 |
@@ -260,7 +264,7 @@ openssl s_client -connect 域名:443 -servername 域名 -tls1_3 -groups X25519 -
 
 判定条件：协商结果为 `TLSv1.3`、只协商 X25519 时握手成功（TLS 1.3 下 `s_client` 不再打印 `Server Temp Key`，所以用 `-groups X25519` 强制验证）、ALPN 为 `h2`、证书链校验返回 `0 (ok)` 且域名匹配（`-verify_hostname`），并额外检查证书是否将在 30 天内过期。表格按握手延迟排序，标出 PASS/FAIL 和未通过的原因（无 HTTP/2、无 X25519、证书已过期、握手失败等），结果同时存到 `/etc/sing-box/manager/sni-scan.json`。
 
-添加 Reality 节点时，SNI 的选项里也可以直接选扫描模式；完全非交互时用 `--sni auto`。扫描结果只代表**这台 VPS** 到该域名的网络与 TLS 能力：客户端所在网络是否同样可访问该域名，需要你自己判断；候选列表也不是“不会被阻断”的保证，请按实际线路挑选。
+添加 Reality 节点时，SNI 的选项里也可以直接选扫描模式；完全非交互时用 `--sni auto`。交互添加时如果 SNI 保持默认 `www.bing.com`，脚本会询问是否按出口地区扫描并改用握手最快的已验证域名（回车即扫描，输入 n 保持 `www.bing.com`）；`-y` 不会扫描。扫描结果只代表**这台 VPS** 到该域名的网络与 TLS 能力：客户端所在网络是否同样可访问该域名，需要你自己判断；候选列表也不是“不会被阻断”的保证，请按实际线路挑选。
 
 ## Trojan 节点与自签证书
 
@@ -572,7 +576,7 @@ sb tg disable     # 停止并移除服务文件与开机自启
 
 ## 服务器 TCP BBR
 
-管理菜单选 **22**，或运行 `sudo sb bbr`。这是服务器级 TCP 设置，不属于任何节点协议。内核需已注册标准 `bbr` 算法（Debian 9+ / Ubuntu 18.04+ / AlmaLinux 8+ 的默认内核都有）；若内核未注册，`sysctl` 会在该项报错。脚本会把 27 项参数写入 `/etc/sysctl.d/99-custom.conf` 并执行 `sysctl --system`，包括：
+`install` 默认会自动执行一次（条件不满足时自动跳过，`--no-bbr` 关闭）；之后也可在管理菜单选 **22**，或运行 `sudo sb bbr`。这是服务器级 TCP 设置，不属于任何节点协议。内核需已注册标准 `bbr` 算法（Debian 9+ / Ubuntu 18.04+ / AlmaLinux 8+ 的默认内核都有）；若内核未注册，`sysctl` 会在该项报错。脚本会把 27 项参数写入 `/etc/sysctl.d/99-custom.conf` 并执行 `sysctl --system`，包括：
 
 - 拥塞控制与队列：`net.ipv4.tcp_congestion_control=bbr`、`net.core.default_qdisc=fq`；
 - 握手与延迟：`net.ipv4.tcp_fastopen=3`（客户端与服务端都启用）、`net.ipv4.tcp_slow_start_after_idle=0`（空闲后不重置拥塞窗口）；
@@ -659,6 +663,10 @@ sudo sb watchdog disable
 默认传输为 XHTTP `mode=auto`，也可以选择 RAW/TCP、WebSocket、gRPC 或 HTTPUpgrade。上游已将后三种传输标记为弃用，优先建议使用 XHTTP。脚本为每个节点生成独立的自签证书，并把证书 SHA-256 pin（分享链接的 `pcs` 参数）写进 VLESS 链接；这与关闭证书验证不同。导入端需支持 Xray 分享链接提案里的 `pcs` 参数，否则应改用受信任证书或在客户端手动配置证书指纹，不要盲目启用 insecure。
 
 Xray 节点使用独立 TCP 端口，脚本不会自动改防火墙。创建节点后，按屏幕提示在系统防火墙和云安全组放行该 TCP 端口。安装步骤、支持方式与排查命令见 [Xray/XHTTP 安装说明](INSTALL_XRAY_CN.md)。
+
+## 更新记录
+
+- `2026.12.06.02`：默认低延迟。`install` 自动应用 `sb bbr` 内核参数（无 `bbr` 内核、OpenVZ / LXC 容器、已有不同的 `99-custom.conf` 时自动跳过，`--no-bbr` 关闭）；所有新建 TCP 入站（含 Telegram SOCKS5、端口转发、Argo 本地入站）都打开 `tcp_fast_open` 并显式写 `tcp_multi_path: false`；新建 Hysteria2 默认 `ignore_client_bandwidth`（客户端统一用 BBR，减少排队和抖动），可用 `--up-mbps` / `--down-mbps` 指定服务端带宽或 `--client-bandwidth` 保持旧行为，分享链接格式不变；交互添加 Reality 且 SNI 为默认 `www.bing.com` 时建议扫描最快的已验证 SNI。多路复用仍默认关闭；已有节点不受影响。
 
 ## 更新脚本
 
