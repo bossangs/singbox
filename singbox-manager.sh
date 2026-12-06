@@ -13,7 +13,7 @@ set -Eeuo pipefail
 umask 077
 trap 'echo "脚本异常退出（第 ${LINENO} 行：${BASH_COMMAND}，退出码 $?）" >&2' ERR
 
-SCRIPT_VERSION="2026.12.03.05"
+SCRIPT_VERSION="2026.12.06.01"
 MARK="# @bossangs-singbox-manager"
 XRAY_MARK="# @bossangs-singbox-xray"
 XRAY_USER="singbox-xray"
@@ -4552,6 +4552,186 @@ EOF
   echo "当前队列规则：$(sysctl -n net.core.default_qdisc 2>/dev/null || echo 未知)"
   echo "当前 TCP Fast Open：$(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null || echo 未知)（3 = 客户端与服务端都启用；sing-box 入站需同时打开 tcp_fast_open）"
   echo "当前 idle 后慢启动：$(sysctl -n net.ipv4.tcp_slow_start_after_idle 2>/dev/null || echo 未知)（0 = 空闲后保留拥塞窗口）"
+  # 交互运行时，顺便列出已有节点让用户选择打开入站 tcp_fast_open；非交互调用（无终端）保持原行为
+  if is_tty_session; then bbr_tfo_offer; fi
+  return 0
+}
+# ---------- 菜单 22：为已有节点开启 TCP Fast Open ----------
+# tcp_fast_open 只对 TCP 类入站有效：VLESS、VMess、Trojan、Shadowsocks、AnyTLS、SOCKS、HTTP。
+# Hysteria2、TUIC 是 QUIC（UDP）协议，没有这个字段，不列入可选列表。
+TFO_PROTO_HINT="VLESS、VMess、Trojan、Shadowsocks、AnyTLS、SOCKS"
+TFO_ELIGIBLE_JQ='select((.type == "vless" or .type == "vmess" or .type == "trojan" or .type == "shadowsocks"
+  or .type == "anytls" or .type == "socks" or .type == "http" or .type == "mixed"))'
+is_tty_session() {
+  # 只有标准输入是终端、且不是 -y / --non-interactive 时才提问，脚本化调用完全不受影响
+  if [[ ! -t 0 ]]; then return 1; fi
+  if (( NONINT )); then return 1; fi
+  return 0
+}
+tfo_entries() {
+  # 每行：节点名<TAB>协议<TAB>端口<TAB>tcp_fast_open
+  [[ -f "$CONF" ]] || return 0
+  jq -r ".inbounds[]? | $TFO_ELIGIBLE_JQ
+    | [.tag, .type, ((.listen_port // .port // \"\") | tostring), ((.tcp_fast_open // false) | tostring)] | @tsv" \
+    "$CONF" 2>/dev/null || true
+}
+tfo_quic_count() {
+  [[ -f "$CONF" ]] || { echo 0; return 0; }
+  jq -r '[.inbounds[]? | select(.type == "hysteria2" or .type == "tuic")] | length' "$CONF" 2>/dev/null || echo 0
+}
+tfo_list() {
+  local tag type port tfo n=0
+  while IFS=$'\t' read -r tag type port tfo; do
+    [[ -n "${tag:-}" ]] || continue
+    n=$((n + 1))
+    printf '  %d) %s（%s，端口 %s）：tcp_fast_open %s\n' "$n" "$tag" "$type" "${port:-未知}" "$(mux_state_word "${tfo:-false}")"
+  done < <(tfo_entries)
+  (( n )) || echo "  （没有）"
+  if (( $(tfo_quic_count) > 0 )); then
+    echo "提示：Hysteria2 / TUIC 使用 QUIC（UDP），不使用 TCP Fast Open，未列入。"
+  fi
+  return 0
+}
+tfo_apply_tags() {
+  # $@：节点名。只写入 .tcp_fast_open = true，不碰 multiplex / padding
+  local tag cur arr
+  local -a want=() already=()
+  for tag in "$@"; do
+    [[ -n "$tag" ]] || continue
+    cur="$(jq -r --arg t "$tag" '([.inbounds[]? | select(.tag == $t) | (.tcp_fast_open // false)] | first) // false' "$CONF" 2>/dev/null || echo false)"
+    if [[ "$cur" == true ]]; then already+=("$tag"); else want+=("$tag"); fi
+  done
+  if (( ${#want[@]} == 0 )); then
+    echo "所选节点的 tcp_fast_open 都已经开启，未做修改。"
+    return 0
+  fi
+  need_sb
+  arr="$(printf '%s\n' "${want[@]}" | jq -R . | jq -s .)"
+  commit_jq --argjson tags "$arr" '
+    .inbounds |= map(if ((.tag as $t | $tags | index($t)) != null) then . + {tcp_fast_open: true} else . end)'
+  echo "已为 ${#want[@]} 个节点打开 tcp_fast_open（multiplex、padding 未改动）：${want[*]}"
+  echo "提示：这是服务器侧设置；客户端也支持并启用 TCP Fast Open（如 sing-box 出站的 tcp_fast_open）时才能实际用上，普通客户端连接不受影响。"
+  if (( ${#already[@]} )); then
+    echo "原本已开启、本次跳过：${already[*]}"
+  fi
+  mux_tfo_note
+  return 0
+}
+bbr_tfo_offer() {
+  # 菜单 22 / 交互式 sb bbr：内核参数生效后，编号列出已有节点让用户选择开启 tcp_fast_open
+  local tag type port tfo answer tok skip i n
+  local -a tags=() ltype=() lport=() ltfo=() picked=() chosen=() toks=()
+  local -A chosen_map=()
+  if [[ ! -f "$CONF" ]]; then
+    echo "未找到 sing-box 配置（$CONF），跳过节点 TCP Fast Open 设置。"
+    return 0
+  fi
+  if [[ -z "$SB" || ! -x "$SB" ]]; then
+    echo "未检测到可用的 sing-box 程序，跳过节点 TCP Fast Open 设置（装好节点后可运行 $(self_cmd) bbr tfo all）。"
+    return 0
+  fi
+  while IFS=$'\t' read -r tag type port tfo; do
+    [[ -n "${tag:-}" ]] || continue
+    tags+=("$tag"); ltype+=("$type"); lport+=("${port:-未知}"); ltfo+=("${tfo:-false}")
+  done < <(tfo_entries)
+  n=${#tags[@]}
+  echo
+  echo "========== 为已有节点开启 TCP Fast Open（tcp_fast_open） =========="
+  if (( n == 0 )); then
+    echo "当前没有可开启 TCP Fast Open 的入站节点（适用协议：$TFO_PROTO_HINT）。"
+    if (( $(tfo_quic_count) > 0 )); then
+      echo "提示：Hysteria2 / TUIC 使用 QUIC（UDP），不使用 TCP Fast Open。"
+    fi
+    return 0
+  fi
+  for ((i = 0; i < n; i++)); do
+    printf '  %d) %s（%s，端口 %s）：tcp_fast_open %s\n' "$((i + 1))" "${tags[i]}" "${ltype[i]}" "${lport[i]}" "$(mux_state_word "${ltfo[i]}")"
+  done
+  if (( $(tfo_quic_count) > 0 )); then
+    echo "提示：Hysteria2 / TUIC 使用 QUIC（UDP），不使用 TCP Fast Open，已自动排除。"
+  fi
+  echo "只改 tcp_fast_open，不动 multiplex；提交前会跑 sing-box check，失败自动恢复原配置。"
+  while true; do
+    if ! read -r -p "输入编号（多选用空格或逗号分隔，如 1 3；all 全选；直接回车跳过）: " answer; then
+      echo
+      echo "已跳过，未改动任何节点。"
+      return 0
+    fi
+    answer="${answer//,/ }"
+    answer="${answer#"${answer%%[![:space:]]*}"}"
+    answer="${answer%"${answer##*[![:space:]]}"}"
+    if [[ -z "$answer" ]]; then
+      echo "已跳过，未改动任何节点。"
+      return 0
+    fi
+    if [[ "${answer,,}" == all || "${answer,,}" == a ]]; then
+      chosen=("${tags[@]}")
+      break
+    fi
+    picked=(); skip=""; toks=(); chosen=(); chosen_map=()
+    read -r -a toks <<<"$answer"
+    for tok in "${toks[@]}"; do
+      if [[ "$tok" =~ ^[0-9]+$ ]] && (( 10#$tok >= 1 && 10#$tok <= n )); then
+        picked+=("$((10#$tok - 1))")
+      else
+        skip="$tok"; break
+      fi
+    done
+    if [[ -n "$skip" ]]; then
+      echo "无效输入：$skip（请输入 1-$n 的编号，多选用空格或逗号分隔，all 全选，或直接回车跳过）"
+      continue
+    fi
+    for i in "${picked[@]}"; do
+      tag="${tags[i]}"
+      if [[ -n "${chosen_map[$tag]:-}" ]]; then continue; fi
+      chosen_map[$tag]=1
+      chosen+=("$tag")
+    done
+    if (( ${#chosen[@]} == 0 )); then
+      echo "没有选中任何节点，未做修改。"
+      return 0
+    fi
+    break
+  done
+  tfo_apply_tags "${chosen[@]}"
+}
+cmd_bbr_tfo() {
+  # 非交互：sb bbr tfo [名称|all]；不带参数只列出 tcp_fast_open 状态
+  local sel="${1:-}" tag found="" d1 d2 d3
+  local -a tags=()
+  need_root
+  need_jq
+  [[ -f "$CONF" ]] || { echo "未找到 sing-box 配置：$CONF"; return 0; }
+  while IFS=$'\t' read -r tag d1 d2 d3; do
+    [[ -n "${tag:-}" ]] || continue
+    tags+=("$tag")
+  done < <(tfo_entries)
+  if (( ${#tags[@]} == 0 )); then
+    echo "当前没有可开启 TCP Fast Open 的入站节点（适用协议：$TFO_PROTO_HINT）。"
+    if (( $(tfo_quic_count) > 0 )); then
+      echo "提示：Hysteria2 / TUIC 使用 QUIC（UDP），不使用 TCP Fast Open。"
+    fi
+    return 0
+  fi
+  if [[ -z "$sel" ]]; then
+    echo "可开启 TCP Fast Open 的节点（适用协议：$TFO_PROTO_HINT）："
+    tfo_list
+    echo "用法：$(self_cmd) bbr tfo <名称|all>"
+    return 0
+  fi
+  if [[ "$sel" == all || "$sel" == a ]]; then
+    tfo_apply_tags "${tags[@]}"
+    return 0
+  fi
+  for tag in "${tags[@]}"; do
+    if [[ "$tag" == "$sel" ]]; then found="$tag"; fi
+  done
+  if [[ -z "$found" ]]; then
+    echo "节点“$sel”不适用 TCP Fast Open（只支持 $TFO_PROTO_HINT；Hysteria2 / TUIC 是 QUIC/UDP）。可用节点："
+    printf '  %s\n' "${tags[@]}"
+    return 0
+  fi
+  tfo_apply_tags "$found"
 }
 cmd_bbr_reset() {
   local previous saved_init available current answer
@@ -5140,7 +5320,7 @@ singbox-manager ${SCRIPT_VERSION}
   argo [add|list|url|log|remove]  管理 Argo（Cloudflare Tunnel）节点
   scan-sni [选项]  Reality SNI 扫描：--region 地区 / --category 分类 / --list 列表 / --file 文件 / --auto
   add-all          新增全部 8 类节点并输出 v2rayNG / NekoBox 两组 Base64 导入内容
-  bbr [status|reset] TCP BBR + fq + TCP Fast Open 等内核参数（写入 /etc/sysctl.d/99-custom.conf）；status 查看，reset 恢复
+  bbr [status|reset|tfo [名称|all]] TCP BBR + fq + TCP Fast Open 等内核参数（写入 /etc/sysctl.d/99-custom.conf）；status 查看，reset 恢复，tfo 列出或开启已有节点的 tcp_fast_open
   mux [status|on|off|padding|client]  多路复用（Multiplex）与 TCP Fast Open：VMess / VLESS（无 Vision）/ Trojan / Shadowsocks
   storage          统计管理脚本、节点数据、备份和日志的磁盘占用（只读）
   traffic [show|disable] 查看/启停 sing-box 入站与出站累计流量
@@ -5258,7 +5438,7 @@ menu() {
     echo "19) 修改节点端口"
     echo "20) 添加本机 VLESS + TLS 入站（域名连接；Xray；默认 XHTTP auto）"
     echo "21) 批量添加全部 8 类节点并输出 v2rayNG / NekoBox 两组 Base64"
-    echo "22) 启用 TCP BBR 与内核网络优化（直接写入 /etc/sysctl.d/99-custom.conf）"
+    echo "22) 启用 TCP BBR 与内核网络优化（写入 /etc/sysctl.d/99-custom.conf，并可选择为已有节点开启 TCP Fast Open）"
     echo "23) 查看管理脚本/节点数据/备份/日志占用"
     echo "24) 节点服务保活/看门狗（启用/状态/检查/停用）"
     echo "25) 统计 sing-box 出入站累计流量"
@@ -5431,7 +5611,7 @@ TXT
     mux|multiplex) prepare_manage; cmd_mux "${2:-menu}" "${3:-}" ;;
     links) need_jq; show_links ;;
     add-all) prepare_manage; add_all_protocols ;;
-    bbr) case "${2:-apply}" in apply|auto) cmd_bbr_apply ;; status|show) cmd_bbr_status ;; reset|off|remove) cmd_bbr_reset ;; *) usage; exit 2 ;; esac ;;
+    bbr) case "${2:-apply}" in apply|auto) cmd_bbr_apply ;; tfo|fastopen) cmd_bbr_tfo "${3:-}" ;; status|show) cmd_bbr_status ;; reset|off|remove) cmd_bbr_reset ;; *) usage; exit 2 ;; esac ;;
     storage|disk) cmd_storage ;;
     watchdog) case "${2:-menu}" in menu) watchdog_menu ;; enable|on) cmd_watchdog_enable ;; status|show) cmd_watchdog_status ;; check|run) cmd_watchdog_check "${3:-}" ;; disable|off|remove) cmd_watchdog_disable ;; loop) cmd_watchdog_loop ;; *) usage; exit 2 ;; esac ;;
     traffic) prepare_manage; cmd_traffic "${2:-show}" ;;

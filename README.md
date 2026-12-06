@@ -108,7 +108,7 @@ Telegram: https://t.me/tuiji_channel
 19) 修改节点端口
 20) 添加本机 VLESS + TLS 入站（域名连接；Xray；默认 XHTTP auto）
 21) 批量添加全部 8 类节点并输出 v2rayNG / NekoBox 两组 Base64
-22) 启用 TCP BBR 与内核网络优化（直接写入 /etc/sysctl.d/99-custom.conf）
+22) 启用 TCP BBR 与内核网络优化（写入 /etc/sysctl.d/99-custom.conf，并可选择为已有节点开启 TCP Fast Open）
 23) 查看管理脚本/节点数据/备份/日志占用
 24) 节点服务保活/看门狗（启用/状态/检查/停用）
 25) 查看 sing-box 入/出累计流量
@@ -532,6 +532,7 @@ sb tg disable     # 停止并移除服务文件与开机自启
 | `sb add-all` | 逐项新增全部 8 类节点，最后输出 v2rayNG 与 NekoBox/sing-box 两组 Base64 内容 |
 | `sb bbr` | 把 27 项内核网络参数（BBR、fq、TCP Fast Open、tcp_slow_start_after_idle 等）写入 `/etc/sysctl.d/99-custom.conf` 并立即生效 |
 | `sb bbr status` / `sb bbr reset` | 查看 BBR / 队列规则 / TCP Fast Open 状态，或恢复修改前的拥塞控制算法 |
+| `sb bbr tfo [名称\|all]` | 列出或为已有节点打开入站 `tcp_fast_open`（只改这一项，不动 multiplex） |
 | `sb mux` | 多路复用（Multiplex）/ TCP Fast Open 菜单 |
 | `sb mux status` | 列出适用节点的 mux、padding、`tcp_fast_open` 状态 |
 | `sb mux on [名称\|all]` | 为全部或指定节点启用 multiplex（h2mux，padding 关闭）并打开 `tcp_fast_open` |
@@ -581,6 +582,16 @@ sb tg disable     # 停止并移除服务文件与开机自启
 
 该文件由脚本整体覆盖写入，请勿把其他自定义参数放在这个文件里。`sudo sb bbr status` 查看当前拥塞控制、队列规则和 TCP Fast Open 值；`sudo sb bbr reset` 确认后恢复原拥塞控制算法。BBR 对不同网络路径的收益并不相同，内核是否支持也不代表它在所有环境里都一定最快。
 
+内核参数生效后，菜单 **22** 会接着列出已有入站节点，让你选择顺便打开入站的 `tcp_fast_open`（内核的 `net.ipv4.tcp_fastopen=3` 只是前提，入站自己不打开这一项不会真正生效）：
+
+- 列表按编号给出每个节点的名称、协议、端口和当前开关状态；
+- 可以输入单个编号、多选（如 `1 3` 或 `1,3`）、`all` 全选，或直接回车跳过（不改动任何节点）；
+- 只写 `tcp_fast_open: true`，不碰 `multiplex` / `padding`，改完照旧跑 `sing-box check`，校验或重启失败会自动恢复原配置；
+- 可开启的协议是 TCP 类入站：VLESS、VMess、Trojan、Shadowsocks、AnyTLS、SOCKS；**Hysteria2、TUIC 是 QUIC（UDP）协议，没有这个字段**，不会出现在列表里；
+- 没有配置、没有 sing-box 程序或没有适用节点时只提示一句，不会报错退出；非交互调用（管道、脚本、`-y`）不会提问，行为与以前一致。
+
+脚本化时用 `sudo sb bbr tfo`（只列状态）、`sudo sb bbr tfo all`（全部适用节点）或 `sudo sb bbr tfo 节点名`（单个节点）。服务器打开后，只有客户端也支持并启用 TCP Fast Open（如 sing-box 出站的 `tcp_fast_open`）才能实际用上；普通客户端的连接不受影响。
+
 ## 多路复用（Multiplex）与 TCP Fast Open
 
 管理菜单选 **34**，或运行 `sudo sb mux`。sing-box 的多路复用把多条连接合并到少数长连接上，减少握手次数，对网页浏览、多标签页这类小请求密集的流量延迟更友好；代价是单条连接突发拥塞时可能互相影响。
@@ -599,7 +610,7 @@ sb tg disable     # 停止并移除服务文件与开机自启
 
 行为：
 
-- 新节点默认打开 `tcp_fast_open`（入站字段），但 **不默认开启 mux**，避免未预期的客户端不匹配。
+- 新节点默认打开 `tcp_fast_open`（入站字段），但 **不默认开启 mux**，避免未预期的客户端不匹配。已有节点的 `tcp_fast_open` 可以在菜单 22 跑完内核优化后顺便选择打开，或单独运行 `sb bbr tfo`。
 - `sb mux on all` 会为全部适用入站写入 `multiplex: {enabled: true, padding: false}` 并打开 `tcp_fast_open`，一次性 `commit_jq` 提交（校验失败会自动恢复原配置）。
 - **服务器打开 mux 不会拒绝未开 mux 的普通连接**，只开 mux 的服务器对现有客户端保持兼容。
 - 客户端必须用支持 **sing-box mux** 的客户端（NekoBox / sing-box 内核）并开启 mux，协议默认 `h2mux`；**Xray / v2rayNG 的 mux（mux.cool）与 sing-box mux 不兼容**，这类客户端请关闭自己的 mux，否则连不上。
