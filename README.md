@@ -77,7 +77,7 @@ sb
 | 35 / 菜单 1 选项 11 | VLESS + TLS（sing-box，不带 Vision） | TCP | 443 | 标准 `type: "vless"` + TLS，**不带** `flow`，因此支持 sing-box 多路复用（`--mux` / `sb mux on`）；每个节点独立自签证书或使用已有证书；与菜单 20 的 Xray VLESS + TLS 是两套不同实现 |
 | 28 / 菜单 1 选项 10 | Argo（Cloudflare Tunnel） | WebSocket（本机只监听 `127.0.0.1`） | 18080 | 安装 `cloudflared`，本机建 VMess 或 VLESS WebSocket 入站，再由 Cloudflare 隧道对外；支持快速隧道（`trycloudflare.com`）和命名隧道（Token + 自己的域名） |
 
-> 菜单 **29** 是 Reality SNI 扫描，菜单 **30 / 31** 是 Telegram 机器人管理与链接推送，菜单 **34** 是多路复用开关，菜单 **35** 是 VLESS + TLS（可开多路复用），详见后面对应章节。
+> 菜单 **29** 是 Reality SNI 扫描，菜单 **30 / 31** 是 Telegram 机器人管理与链接推送，菜单 **34** 是多路复用开关，菜单 **35** 是 VLESS + TLS（可开多路复用），菜单 **36** 是导入 Clash / mihomo 配置，详见后面对应章节。
 
 UUID、密码、密钥等凭据全部在添加节点时随机生成，脚本里没有写死任何密码。
 菜单 **1** 的单个入站选择器可选上面 10 种本机入站协议（含 Trojan、Argo 和 VLESS + TLS），也可选 Xray VLESS + TLS；菜单 **2–6**、**20**、**26–28**、**35** 是对应协议的快捷添加项。VMess 使用标准 AEAD（`alterId=0`）和 TCP 直连，不启用 TLS。
@@ -123,10 +123,11 @@ Telegram: https://t.me/tuiji_channel
 33) 修改节点名称（自定义别名）
 34) 多路复用（Multiplex）/ TCP Fast Open 开关（VMess、VLESS 无 Vision、Trojan、Shadowsocks）
 35) 添加 VLESS + TLS（标准 TCP + TLS，不带 Vision；支持多路复用；非 Xray）
+36) 导入 Clash / mihomo 配置或订阅（转换为 sing-box 出站）
 0) 退出
 ```
 
-菜单 **1** 会先让你选择要添加的本机入站协议；直接回车默认创建 VLESS + Reality + Vision，也可选择 Hysteria2、TUIC、AnyTLS、Shadowsocks、Telegram SOCKS5、VLESS + TLS（Xray）、VMess AEAD、Trojan、Argo 或 VLESS + TLS（sing-box，支持多路复用）。菜单 **2–6**、**20**、**26–28**、**35** 仍可直接添加对应协议。原有菜单项和编号保持不变，新增项一律顺延放在最后（32–35）。VMess 以 TCP 直连本机公网地址，使用 `alterId=0`，并生成标准 `vmess://` 链接。VLESS + Reality 入站的服务器地址自动识别或按需填写，UUID、Reality 密钥和 short ID 在本机生成，SNI 与客户端指纹可配置。示例链接里的 `packetEncoding=xudp` 是客户端 VLESS 出站设置，不是服务端入站字段；sing-box 客户端默认使用 xudp，因此本机入站不需要单独配置它。
+菜单 **1** 会先让你选择要添加的本机入站协议；直接回车默认创建 VLESS + Reality + Vision，也可选择 Hysteria2、TUIC、AnyTLS、Shadowsocks、Telegram SOCKS5、VLESS + TLS（Xray）、VMess AEAD、Trojan、Argo 或 VLESS + TLS（sing-box，支持多路复用）。菜单 **2–6**、**20**、**26–28**、**35** 仍可直接添加对应协议。原有菜单项和编号保持不变，新增项一律顺延放在最后（32–36）。菜单 **36** 导入 Clash / mihomo 配置或订阅，见“导入 Clash / mihomo 配置”。VMess 以 TCP 直连本机公网地址，使用 `alterId=0`，并生成标准 `vmess://` 链接。VLESS + Reality 入站的服务器地址自动识别或按需填写，UUID、Reality 密钥和 short ID 在本机生成，SNI 与客户端指纹可配置。示例链接里的 `packetEncoding=xudp` 是客户端 VLESS 出站设置，不是服务端入站字段；sing-box 客户端默认使用 xudp，因此本机入站不需要单独配置它。
 
 ### sing-box 入站 / 出站累计流量
 
@@ -478,6 +479,76 @@ sb relay del
 
 记得在中转机的防火墙放行入口端口：中转按入口协议放行（见“防火墙”），端口转发按添加时选择的 `tcp` / `udp` / `both` 放行。落地机上对应的端口也要允许中转机访问。
 
+## 导入 Clash / mihomo 配置（转换为 sing-box 出站）
+
+把 Clash / mihomo 的配置文件或订阅里的节点转换成 sing-box 出站：每个节点按节点名命名（重名自动加 `-2`、`-3`），再加上一个 selector **`proxy`**（默认选 `auto`）和一个 urltest **`auto`**（每 5 分钟测一次延迟，自动选最快的节点）。
+
+```bash
+sb import-clash /root/clash.yaml
+```
+
+```bash
+sb import-clash 'https://example.com/api/v1/client/subscribe?token=xxx'
+```
+
+也可以在菜单里选 **36**，按提示输入文件路径或订阅地址。
+
+**支持的来源**
+
+- Clash / mihomo 完整配置或订阅（YAML，读取其中的 `proxies`；`proxy-groups`、`rules` 不转换）。下载订阅时使用 `clash.meta` 的 User-Agent，订阅服务会返回 Clash 格式。
+- 如果内容不是 YAML，再按 Base64 或纯文本的分享链接列表解析（`vless://`、`vmess://`、`trojan://`、`hysteria2://`、`tuic://`、`anytls://`、`ss://`，与中转的落地链接解析相同）。
+- 配置里的 `proxy-providers` 不会自动下载，需要的话把它们的地址单独导入。
+
+**两种导入方式**
+
+- **合并到本机配置（默认）**：只在 `/etc/sing-box/config.json` 里新增节点出站、`proxy` 和 `auto`；入站、原有出站和原有路由都不动，`route.final` 仍是原来的出口（通常是 `direct`），所以默认**不会**改变现有节点的流量走向。想让某个本机入站的流量改走导入的节点（相当于把它变成中转入口），加 `--route 入站名称`：
+
+  ```bash
+  sb import-clash /root/clash.yaml --route reality-1
+  ```
+
+  写入前会备份到 `/var/backups/sing-box-manager/`，写入后用 `sing-box check` 校验并重启服务，校验或启动失败会自动恢复原配置。再次导入会**替换**上一次导入的全部节点（记录在 `/etc/sing-box/manager/clash-import.json`），不会越积越多。如果本机配置里已经有不是本功能创建的 `proxy` 或 `auto` 出站，脚本会停下，不会覆盖。
+
+  ```bash
+  sb import-clash status
+  ```
+
+  ```bash
+  sb import-clash clear
+  ```
+
+  `status` 查看上次导入的来源和节点，`clear` 删除上次导入的全部节点、分组和 `--route` 规则。
+
+- **生成独立客户端配置**：加 `--output 文件`，生成一份完整的 sing-box 客户端配置（本地 `127.0.0.1:2080` HTTP / SOCKS5 混合端口，默认走 `proxy` → `auto`），**不改本机服务配置**。目标文件已存在时先备份为 `文件.bak-时间`；没通过 `sing-box check` 就不写入。端口可用 `--listen-port` 修改：
+
+  ```bash
+  sb import-clash /root/clash.yaml --output /root/sing-box-client.json --listen-port 7890
+  ```
+
+**转换范围**
+
+| Clash 类型 | 转换为 | 说明 |
+| --- | --- | --- |
+| `ss` | `shadowsocks` | 含 2022 加密（`2022-blake3-*`）、`udp-over-tcp`；插件 `obfs`（http / tls）→ `obfs-local`，`v2ray-plugin`（仅 websocket）→ `v2ray-plugin`，`shadow-tls` → 额外生成一个 `shadowtls` 辅助出站（`节点名-shadowtls`，不进分组）。`restls`、`kcptun` 等插件跳过 |
+| `vmess` | `vmess` | TCP / WS / gRPC / H2 / HTTP、TLS、`packet-encoding`、`global-padding`、`authenticated-length` |
+| `vless` | `vless` | TLS 与 Reality（`reality-opts` → `public_key` / `short_id`，自动开启 uTLS）、`flow: xtls-rprx-vision`、WS / gRPC / H2 / HTTP / HTTPUpgrade（`v2ray-http-upgrade`）。**XHTTP 跳过**（sing-box 不支持）；`encryption` 非 `none` 的跳过 |
+| `trojan` | `trojan` | TCP / WS / gRPC；trojan-go 的 `ss-opts` 跳过 |
+| `hysteria2` | `hysteria2` | `obfs: salamander`、端口跳跃 `ports: 443,20000-30000` → `server_ports`、`hop-interval`、`up` / `down`（支持 `50 Mbps`、`1 Gbps` 写法） |
+| `hysteria` | `hysteria` | Hysteria v1，只支持 `protocol: udp` |
+| `tuic` | `tuic` | 只支持 TUIC v5；带 `token` 的 v4 节点跳过 |
+| `anytls` | `anytls` | 含空闲会话参数 |
+| `wireguard` | **endpoint** `wireguard` | 按 sing-box 1.11+ 的新格式写在 `endpoints` 里；`reserved` 支持数组、`"1,2,3"` 和 Base64 三种写法；支持 `peers` 多 peer；AmneziaWG 跳过 |
+| `naive` | `naive` | 需要本机 sing-box 支持 naive 出站（官方 1.14.12 Linux 发布包实测支持，包里自带 `libcronet.so`）；不支持时该节点在预检时被跳过并给出 sing-box 的报错 |
+| `socks5` | `socks` | 带 TLS 的 SOCKS5 跳过（sing-box 不支持） |
+| `http` | `http` | 可带 TLS、自定义请求头 |
+| `ssr`、`snell`、`mieru`、`ssh` 等 | — | 跳过并提示 |
+
+通用字段：`tls` / `servername` / `sni` / `skip-cert-verify` / `alpn` / `client-fingerprint`（uTLS）/ `ech-opts`、`tfo`、`mptcp`、`smux`（→ `multiplex`，含 brutal）、`udp: false`（→ `network: tcp`）、`dialer-proxy`（→ `detour`，指向本次导入的同名节点）。证书指纹锁定 `fingerprint` 和自定义 CA 会被忽略并提示。WS 路径里的 `?ed=2048` 会转成 `max_early_data`。`network: http`（TCP + HTTP 伪装头）按 sing-box 的 HTTP 传输处理，与 Xray / V2Ray 服务端可能不兼容，会单独提示。
+
+**单个节点出错不会中断导入**：每个节点转换后都会单独用 `sing-box check` 预检，转换失败或校验不通过的节点会列在“已跳过”里并写明原因，其余节点照常导入。
+
+**YAML 解析工具**：依次使用已安装的 `yq`（mikefarah 版或 Python 版都可以）、`python3` + PyYAML；都没有时自动下载对应架构的 mikefarah/yq 到 `/usr/local/bin/singbox-yq`（不会覆盖系统里已有的 `yq`）。只导入分享链接列表时不需要 YAML 工具。
+
 ## Telegram 机器人（推送与远程管理）
 
 机器人可以做两件事：把节点分享链接**主动推送到 Telegram**，以及常驻后台，让你在手机上用命令**查看节点、新建、删除、跑 SNI 扫描**。
@@ -581,6 +652,10 @@ sb tg disable     # 停止并移除服务文件与开机自启
 | `sb relay forward` | 添加端口转发（TCP/UDP → 目标地址:端口） |
 | `sb relay list` | 查看中转/转发和分享链接 |
 | `sb relay del 名称` | 删除中转/转发 |
+| `sb import-clash 文件\|URL` | 导入 Clash / mihomo 配置或订阅（也支持 Base64 分享链接列表），转成 sing-box 出站 + `proxy` / `auto` 分组，默认合并进本机配置（入站不动） |
+| `sb import-clash … --route 入站名` | 导入后让这个入站的流量走 `proxy` |
+| `sb import-clash … --output 文件` | 生成独立的 sing-box 客户端配置，不改本机配置（`--listen-port` 改本地端口，默认 `2080`） |
+| `sb import-clash status` / `clear` | 查看 / 清除上次导入的节点 |
 | `sb port` | 修改节点端口（按提示选择） |
 | `sb port 名称 新端口` | 直接把节点改到新端口，UUID、密钥、密码、指纹都不变 |
 | `sb xray add` | 添加 Xray VLESS + TLS 节点，默认 XHTTP auto |
@@ -695,6 +770,7 @@ Xray 节点使用独立 TCP 端口，脚本不会自动改防火墙。创建节�
 
 ## 更新记录
 
+- `2026.12.30.01`：新增 `sb import-clash <文件|URL>`（菜单 36）：把 Clash / mihomo 配置或订阅（也支持 Base64 / 纯文本分享链接列表）转换成 sing-box 出站，覆盖 Shadowsocks（含 2022、obfs / v2ray-plugin / shadow-tls 插件）、VMess、VLESS（TLS / Reality / Vision，WS / gRPC / H2 / HTTP / HTTPUpgrade）、Trojan、Hysteria2（obfs、端口跳跃）、Hysteria、TUIC v5、AnyTLS、WireGuard（endpoint）、Naive、SOCKS5、HTTP；不支持的节点（XHTTP、SSR、Snell、TUIC v4 等）逐个跳过并说明原因。默认合并进本机配置并加上 `proxy` / `auto` 分组，入站和原有路由不动（`--route` 可让指定入站走导入的节点），写入前备份、`sing-box check` 校验、失败自动回滚；`--output` 生成独立客户端配置。YAML 用 yq 或 python3 + PyYAML 解析，都没有时自动下载 yq。已有节点不受影响。
 - `2026.12.29.01`：Reality SNI 按 VPS 所在机房 / 云厂商自动选择。用 ip-api.com（备用 ipinfo.io）识别 ASN，映射到同网络候选（AWS 优先 d1.awsstatic.com 等，见“按机房 / 云厂商自动选择 SNI”），再用 curl 实测 TLS 1.3 + h2 + 首页 200 不跳转，按 TLS 握手耗时（相同比总耗时）选最快的；`-y`、`--sni auto`、交互菜单选项 5 与“自动选择”提示都走这条路径，失败回退原有的按地区扫描 / `www.bing.com`。新增 `sb scan-sni --dc`、`--provider`、环境变量 `SB_REALITY_SNI` / `SB_SNI_PROVIDER` / `SB_SNI_AUTO=0`。已有节点不受影响。
 - `2026.12.06.02`：默认低延迟。`install` 自动应用 `sb bbr` 内核参数（无 `bbr` 内核、OpenVZ / LXC 容器、已有不同的 `99-custom.conf` 时自动跳过，`--no-bbr` 关闭）；所有新建 TCP 入站（含 Telegram SOCKS5、端口转发、Argo 本地入站）都打开 `tcp_fast_open` 并显式写 `tcp_multi_path: false`；新建 Hysteria2 默认 `ignore_client_bandwidth`（客户端统一用 BBR，减少排队和抖动），可用 `--up-mbps` / `--down-mbps` 指定服务端带宽或 `--client-bandwidth` 保持旧行为，分享链接格式不变；交互添加 Reality 且 SNI 为默认 `www.bing.com` 时建议扫描最快的已验证 SNI。多路复用仍默认关闭；已有节点不受影响。
 
@@ -849,6 +925,8 @@ nft list ruleset
 | `/etc/sing-box/manager/relays/` | 中转和端口转发记录 |
 | `/etc/sing-box/certs/` | 自签证书（每个 TLS 节点一个 `<节点名>.crt/.key`；旧节点用 `server.crt`） |
 | `/etc/sing-box/manager/sni-scan.json` | 最近一次 Reality SNI 扫描结果 |
+| `/etc/sing-box/manager/clash-import.json` | 上次 `sb import-clash` 导入的来源和出站名称（再次导入 / `clear` 时用来替换或删除） |
+| `/usr/local/bin/singbox-yq` | 导入 Clash YAML 时自动下载的 yq（仅在没有 yq 和 PyYAML 时） |
 | `/etc/sing-box/manager/argo/` | Argo 节点记录与命名隧道 Token（root only） |
 | `/usr/local/bin/cloudflared` | Argo 隧道内核（首次添加 Argo 节点时下载） |
 | `/etc/systemd/system/cloudflared-<节点名>.service` / `/etc/init.d/cloudflared-<节点名>` | 每个 Argo 节点的隧道服务 |
