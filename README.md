@@ -217,7 +217,9 @@ sb install -y
 | `-y` / `--yes` / `--non-interactive` | 完全不提问，未给的参数用默认值 |
 | `--tag` / `--name 名称` | 节点名（默认自动生成，如 `reality-1`） |
 | `--port 端口` | 端口（默认自动选一个空闲端口） |
-| `--sni 域名` / `--sni auto` | Reality 的 SNI；`auto` 先按出口地区扫描，再自动用最快的那个；`-y` 且不给 `--sni` 时固定用 `www.bing.com`，不扫描 |
+| `--sni 域名` / `--sni auto` | Reality 的 SNI；`auto` 先按 VPS 所在机房 / 云厂商选同网络最快的域名，失败再按出口地区扫描；`-y` 且不给 `--sni` 时也按机房自动选，全部失败才用 `www.bing.com` |
+| `--provider aws` / `SB_SNI_PROVIDER=aws` | 跳过 IP 识别，直接按指定厂商选 SNI（aws / gcp / azure / oracle / cloudflare / alibaba / tencent / vultr / digitalocean / linode / hetzner / ovh / none） |
+| `SB_REALITY_SNI=域名` / `SB_SNI_AUTO=0` | 环境变量：手动指定 Reality SNI（`--sni` 优先）/ 关闭按机房自动选择（`-y` 回到固定 `www.bing.com`） |
 | `--up-mbps N` / `--down-mbps N` | Hysteria2 服务端带宽上限（Mbps），只在你给出时写入；不给时默认 `ignore_client_bandwidth`（客户端统一用 BBR） |
 | `--client-bandwidth` | Hysteria2 保持旧行为：尊重客户端自己声明的带宽（Brutal 拥塞控制） |
 | `--no-bbr` | `install` 时不自动应用 BBR / sysctl 调优 |
@@ -247,6 +249,7 @@ sb scan-sni --category dev        # 按分类：big-tech / cdn / dev / media / e
 sb scan-sni --list "www.bing.com,github.com"
 sb scan-sni --file ~/sni.txt      # 一行一个域名，支持逗号/空格分隔
 sb scan-sni --region JP --auto    # 只输出最快的一个，便于脚本使用
+sb scan-sni --dc                  # 按 VPS 所在机房 / 云厂商选同网络候选并实测（--provider aws 可强制厂商）
 ```
 
 三种模式：
@@ -263,6 +266,32 @@ openssl s_client -connect 域名:443 -servername 域名 -tls1_3 -groups X25519 -
 ```
 
 判定条件：协商结果为 `TLSv1.3`、只协商 X25519 时握手成功（TLS 1.3 下 `s_client` 不再打印 `Server Temp Key`，所以用 `-groups X25519` 强制验证）、ALPN 为 `h2`、证书链校验返回 `0 (ok)` 且域名匹配（`-verify_hostname`），并额外检查证书是否将在 30 天内过期。表格按握手延迟排序，标出 PASS/FAIL 和未通过的原因（无 HTTP/2、无 X25519、证书已过期、握手失败等），结果同时存到 `/etc/sing-box/manager/sni-scan.json`。
+
+### 按机房 / 云厂商自动选择 SNI
+
+Reality 服务端每处理一个新连接都要和 SNI 目标站握手，目标站和 VPS 在同一个云网络里时握手最快。添加 Reality 节点时（`-y`、`--sni auto`、交互菜单选项 5，或交互时同意“自动选择”）脚本会：
+
+1. 用公网 IP 查 ASN / 机构名识别厂商：先 `ip-api.com`（as / org / isp / hosting），失败用 `ipinfo.io/org`，再失败就当作“未识别”；超时都很短，curl / wget 任一即可，不影响安装。
+2. 按厂商取同网络候选：
+
+| 厂商（ASN 举例） | 候选 SNI（按顺序） |
+| --- | --- |
+| AWS（AS16509 / AS14618） | d1.awsstatic.com、a0.awsstatic.com、aws.amazon.com、www.amazon.com |
+| Google Cloud（AS15169 / AS396982） | www.google.com、cloud.google.com、www.android.com、developers.google.com、www.youtube.com |
+| Microsoft Azure（AS8075） | www.bing.com、www.msn.com、www.linkedin.com |
+| Oracle Cloud（AS31898） | docs.oracle.com、cloud.oracle.com |
+| Cloudflare（AS13335） | www.cloudflare.com、developers.cloudflare.com、cdnjs.cloudflare.com、one.one.one.one |
+| 阿里云（AS45102 / AS37963） | www.alibabacloud.com、www.aliexpress.com、www.alibaba.com |
+| 腾讯云（AS132203 / AS45090） | www.tencentcloud.com、cloud.tencent.com |
+| Vultr（AS20473） | docs.vultr.com、blogs.vultr.com |
+| DigitalOcean（AS14061） | www.digitalocean.com、docs.digitalocean.com |
+| Linode / Akamai（AS63949） | www.apple.com、www.icloud.com（Akamai 边缘） |
+| Hetzner（AS24940） | www.hetzner.com、docs.hetzner.com |
+| OVHcloud（AS16276） | 自家站点不支持 TLS 1.3，直接用通用列表 |
+| 未识别 / 非云机房，或同网络候选都不可用 | addons.mozilla.org、www.mozilla.org、www.bing.com、www.apple.com、www.icloud.com、www.cloudflare.com |
+
+3. 在本机用 `curl -w`（不加 `-L`）逐个实测：必须 TLS 1.3、HTTP/2、首页状态码正好 200 且不跳转（3xx 一律淘汰）；有 openssl 时再复核 X25519 和证书。按 TLS 握手耗时（`time_appconnect - time_connect`）排序，相同再比总耗时；打印每个候选的 TLS 握手、总耗时、状态码和最终选中的域名。
+4. 全部不通过时回退到原有逻辑：`--sni auto` 走按出口地区扫描，`-y` 用 `www.bing.com`。
 
 添加 Reality 节点时，SNI 的选项里也可以直接选扫描模式；完全非交互时用 `--sni auto`。交互添加时如果 SNI 保持默认 `www.bing.com`，脚本会询问是否按出口地区扫描并改用握手最快的已验证域名（回车即扫描，输入 n 保持 `www.bing.com`）；`-y` 不会扫描。扫描结果只代表**这台 VPS** 到该域名的网络与 TLS 能力：客户端所在网络是否同样可访问该域名，需要你自己判断；候选列表也不是“不会被阻断”的保证，请按实际线路挑选。
 
@@ -666,6 +695,7 @@ Xray 节点使用独立 TCP 端口，脚本不会自动改防火墙。创建节�
 
 ## 更新记录
 
+- `2026.12.29.01`：Reality SNI 按 VPS 所在机房 / 云厂商自动选择。用 ip-api.com（备用 ipinfo.io）识别 ASN，映射到同网络候选（AWS 优先 d1.awsstatic.com 等，见“按机房 / 云厂商自动选择 SNI”），再用 curl 实测 TLS 1.3 + h2 + 首页 200 不跳转，按 TLS 握手耗时（相同比总耗时）选最快的；`-y`、`--sni auto`、交互菜单选项 5 与“自动选择”提示都走这条路径，失败回退原有的按地区扫描 / `www.bing.com`。新增 `sb scan-sni --dc`、`--provider`、环境变量 `SB_REALITY_SNI` / `SB_SNI_PROVIDER` / `SB_SNI_AUTO=0`。已有节点不受影响。
 - `2026.12.06.02`：默认低延迟。`install` 自动应用 `sb bbr` 内核参数（无 `bbr` 内核、OpenVZ / LXC 容器、已有不同的 `99-custom.conf` 时自动跳过，`--no-bbr` 关闭）；所有新建 TCP 入站（含 Telegram SOCKS5、端口转发、Argo 本地入站）都打开 `tcp_fast_open` 并显式写 `tcp_multi_path: false`；新建 Hysteria2 默认 `ignore_client_bandwidth`（客户端统一用 BBR，减少排队和抖动），可用 `--up-mbps` / `--down-mbps` 指定服务端带宽或 `--client-bandwidth` 保持旧行为，分享链接格式不变；交互添加 Reality 且 SNI 为默认 `www.bing.com` 时建议扫描最快的已验证 SNI。多路复用仍默认关闭；已有节点不受影响。
 
 ## 更新脚本
