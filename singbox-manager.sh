@@ -13,7 +13,7 @@ set -Eeuo pipefail
 umask 077
 trap 'echo "脚本异常退出（第 ${LINENO} 行：${BASH_COMMAND}，退出码 $?）" >&2' ERR
 
-SCRIPT_VERSION="2026.12.06.02"
+SCRIPT_VERSION="2026.12.29.01"
 MARK="# @bossangs-singbox-manager"
 XRAY_MARK="# @bossangs-singbox-xray"
 XRAY_USER="singbox-xray"
@@ -172,7 +172,7 @@ valid_tag() {
 declare -A OPTS=()
 PARGS=()
 NONINT=0
-BOOL_OPTS=" yes non-interactive self-signed auto quick json help auto-push tg-push mux mux-padding no-bbr client-bandwidth "
+BOOL_OPTS=" yes non-interactive self-signed auto quick json dc help auto-push tg-push mux mux-padding no-bbr client-bandwidth "
 optv() {
   # 依次取第一个非空的选项值，没有时输出空（始终返回 0，避免 set -e 误退出）
   local x
@@ -2161,7 +2161,8 @@ sni_interactive() {
   echo "2) 按本机出口地区自动扫描"
   echo "3) 按分类扫描（big-tech / cdn / dev / media / ecom）"
   echo "4) 自定义域名列表扫描（逗号分隔或文件路径）"
-  read -r -p "选择 [1-4，默认 1]: " c || c=1
+  echo "5) 按 VPS 所在机房 / 云厂商自动选择（同网络域名，实测握手最快）"
+  read -r -p "选择 [1-5，默认 1]: " c || c=1
   OPTS[category]=""; OPTS[file]=""; OPTS[list]=""
   case "${c:-1}" in
     1)
@@ -2178,6 +2179,14 @@ sni_interactive() {
     4)
       prompt l "域名列表（逗号或空格分隔，也可以输入文件路径）" ""
       if [[ -f "$l" ]]; then OPTS[file]="$l"; else OPTS[list]="$l"; fi ;;
+    5)
+      sni_dc_pick
+      if [[ -n "$SNI_DC_BEST" ]]; then
+        sni_save_cache
+        sni_select "$__var"
+        return 0
+      fi
+      echo "回退到按出口地区扫描。" ;;
   esac
   sni_need_openssl
   sni_run || true
@@ -2198,6 +2207,7 @@ sni_auto_pick() {
   printf '%s' "$best"
 }
 cmd_scan_sni() {
+  if opt_bool dc || [[ -n "$(optv provider)" ]]; then cmd_scan_sni_dc; return 0; fi
   sni_need_openssl
   sni_run
   sni_save_cache
@@ -2210,13 +2220,314 @@ cmd_scan_sni() {
   fi
 }
 
+# ---------- 按 VPS 所在机房 / 云厂商自动选择 Reality SNI ----------
+# 思路：Reality 服务端每个新连接都要和 SNI 目标站握手，目标站和本机在同一云网络里时握手最快。
+# 1) 用公网 IP 的 ASN / 机构名识别云厂商（ip-api.com → ipinfo.io → 放弃），超时都很短，失败不影响安装；
+# 2) 按厂商取候选列表（只放支持 TLS 1.3 + HTTP/2、首页 200 且不跳转的域名）；
+# 3) 在本机用 curl -w 实测握手 / 总耗时，验证 TLS 1.3 + h2 + 200 无跳转（有 openssl 时再验 X25519 + 证书），选最快的。
+# 手动覆盖：--sni 域名 / 环境变量 SB_REALITY_SNI；强制厂商：--provider aws 或 SB_SNI_PROVIDER=aws；
+# 关闭自动选择：SB_SNI_AUTO=0（-y 时回到固定 www.bing.com）。
+SNI_PROVIDER=""
+SNI_PROVIDER_NAME=""
+SNI_PROVIDER_INFO=""
+SNI_DC_BEST=""
+SNI_DC_BEST_MS=""
+SNI_DC_BEST_TOTAL=""
+sni_http_get() {
+  # $1 URL；短超时，curl / wget 二选一，失败输出空
+  if have curl; then
+    curl -fsS --connect-timeout 3 --max-time 5 "$1" 2>/dev/null || true
+  elif have wget; then
+    wget -qO- -T 5 -t 1 "$1" 2>/dev/null || true
+  fi
+  return 0
+}
+sni_json_field() {
+  # $1 JSON 文本 $2 字段名；有 jq 用 jq，没有就用 sed 取字符串/布尔值
+  local v=""
+  if have jq; then
+    v="$(printf '%s' "$1" | jq -r --arg k "$2" '.[$k] // empty | tostring' 2>/dev/null || true)"
+  else
+    v="$(printf '%s' "$1" | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" | head -n1)"
+    [[ -n "$v" ]] || v="$(printf '%s' "$1" | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\\(true\\|false\\).*/\\1/p" | head -n1)"
+  fi
+  printf '%s' "$v"
+}
+sni_provider_classify() {
+  # $1 "ASxxxx 机构名 / ISP" 文本；输出厂商代号（aws gcp azure oracle cloudflare alibaba tencent vultr digitalocean linode hetzner ovh），识别不了输出空
+  local t asn
+  t="${1,,}"
+  asn="$(grep -oE '\bas[0-9]+' <<<"$t" | head -n1 || true)"
+  asn="${asn#as}"
+  case "$asn" in
+    16509|14618|8987|39111|7224|10124) echo aws; return 0 ;;
+    15169|396982|19527|36040|36492|139070|139190) echo gcp; return 0 ;;
+    8075|8068|8069|12076|3598) echo azure; return 0 ;;
+    31898|7160|792|793|794|1630) echo oracle; return 0 ;;
+    13335|209242|132892|395747) echo cloudflare; return 0 ;;
+    45102|37963|24429|45103|45104|134963) echo alibaba; return 0 ;;
+    132203|45090|132591|133478) echo tencent; return 0 ;;
+    20473|64515) echo vultr; return 0 ;;
+    14061|393406|200130|62567) echo digitalocean; return 0 ;;
+    63949|20940|16625|21342|32787) echo linode; return 0 ;;
+    24940|213230|212317|215859) echo hetzner; return 0 ;;
+    16276|35540) echo ovh; return 0 ;;
+  esac
+  case "$t" in
+    *amazon*|*aws*) echo aws ;;
+    *google*) echo gcp ;;
+    *microsoft*|*azure*) echo azure ;;
+    *oracle*) echo oracle ;;
+    *cloudflare*) echo cloudflare ;;
+    *alibaba*|*aliyun*|*alicloud*) echo alibaba ;;
+    *tencent*) echo tencent ;;
+    *vultr*|*choopa*|*"constant company"*) echo vultr ;;
+    *digitalocean*) echo digitalocean ;;
+    *linode*|*akamai*) echo linode ;;
+    *hetzner*) echo hetzner ;;
+    *ovh*) echo ovh ;;
+    *) echo "" ;;
+  esac
+}
+sni_provider_label() {
+  case "$1" in
+    aws) echo "AWS" ;; gcp) echo "Google Cloud" ;; azure) echo "Microsoft Azure" ;; oracle) echo "Oracle Cloud" ;;
+    cloudflare) echo "Cloudflare" ;; alibaba) echo "阿里云 Alibaba Cloud" ;; tencent) echo "腾讯云 Tencent Cloud" ;;
+    vultr) echo "Vultr" ;; digitalocean) echo "DigitalOcean" ;; linode) echo "Linode / Akamai" ;;
+    hetzner) echo "Hetzner" ;; ovh) echo "OVHcloud" ;; *) echo "未识别（通用列表）" ;;
+  esac
+}
+sni_provider_candidates() {
+  # $1 厂商代号；只列同网络候选（2026-12 实测首页 200 / h2 / TLS 1.3，安装时还会在本机重新验证）
+  # 同网络候选全部不可用时，sni_dc_pick 再测 sni_generic_candidates
+  case "$1" in
+    aws)          echo "d1.awsstatic.com a0.awsstatic.com aws.amazon.com www.amazon.com" ;;
+    gcp)          echo "www.google.com cloud.google.com www.android.com developers.google.com www.youtube.com" ;;
+    azure)        echo "www.bing.com www.msn.com www.linkedin.com" ;;
+    oracle)       echo "docs.oracle.com cloud.oracle.com" ;;
+    cloudflare)   echo "www.cloudflare.com developers.cloudflare.com cdnjs.cloudflare.com one.one.one.one" ;;
+    alibaba)      echo "www.alibabacloud.com www.aliexpress.com www.alibaba.com" ;;
+    tencent)      echo "www.tencentcloud.com cloud.tencent.com" ;;
+    vultr)        echo "docs.vultr.com blogs.vultr.com" ;;
+    digitalocean) echo "www.digitalocean.com docs.digitalocean.com" ;;
+    linode)       echo "www.apple.com www.icloud.com" ;;  # Akamai 边缘承载
+    hetzner)      echo "www.hetzner.com docs.hetzner.com" ;;
+    ovh)          echo "" ;;  # OVH 自家站点不支持 TLS 1.3，直接用通用列表
+    *)            echo "" ;;
+  esac
+}
+sni_generic_candidates() {
+  # 未识别厂商 / 非云机房，或同网络候选都不可用时：addons.mozilla.org 优先，然后是原有默认的大站
+  echo "addons.mozilla.org www.mozilla.org www.bing.com www.apple.com www.icloud.com www.cloudflare.com"
+}
+sni_detect_provider() {
+  # 设置 SNI_PROVIDER / SNI_PROVIDER_NAME / SNI_PROVIDER_INFO；任何一步失败都只是“未识别”
+  local forced j as org isp hosting
+  SNI_PROVIDER=""; SNI_PROVIDER_INFO=""
+  forced="$(optv provider dc)"; [[ -n "$forced" ]] || forced="${SB_SNI_PROVIDER:-}"
+  if [[ -n "$forced" && "$forced" != 1 ]]; then
+    forced="${forced,,}"
+    case "$forced" in
+      amazon) forced=aws ;; google|gce) forced=gcp ;; microsoft) forced=azure ;; akamai) forced=linode ;;
+      aliyun) forced=alibaba ;; do) forced=digitalocean ;; none|generic|default) forced="" ;;
+    esac
+    SNI_PROVIDER="$forced"; SNI_PROVIDER_INFO="手动指定"
+    SNI_PROVIDER_NAME="$(sni_provider_label "$SNI_PROVIDER")"
+    return 0
+  fi
+  j="$(sni_http_get 'http://ip-api.com/json/?fields=status,as,org,isp,hosting')"
+  if [[ "$j" == *'"success"'* ]]; then
+    as="$(sni_json_field "$j" as)"; org="$(sni_json_field "$j" org)"; isp="$(sni_json_field "$j" isp)"
+    hosting="$(sni_json_field "$j" hosting)"
+    SNI_PROVIDER_INFO="${as:-?}${org:+ / $org}${isp:+ / $isp}"
+    if [[ "$hosting" == true ]]; then SNI_PROVIDER_INFO+=" / 机房 IP"; fi
+    SNI_PROVIDER="$(sni_provider_classify "$as $org $isp")"
+  fi
+  if [[ -z "$SNI_PROVIDER" ]]; then
+    org="$(sni_http_get 'https://ipinfo.io/org' | head -n1 | tr -d '\r')"
+    if [[ -n "$org" && "$org" != *'{'* ]]; then
+      [[ -n "$SNI_PROVIDER_INFO" ]] || SNI_PROVIDER_INFO="$org"
+      SNI_PROVIDER="$(sni_provider_classify "$org")"
+    fi
+  fi
+  SNI_PROVIDER_NAME="$(sni_provider_label "$SNI_PROVIDER")"
+  return 0
+}
+sni_curl_tls13_ok() {
+  have curl || return 1
+  local h
+  h="$(curl --help all 2>/dev/null || curl --help 2>/dev/null || true)"
+  [[ "$h" == *--tlsv1.3* ]]
+}
+sni_openssl_ok() {
+  have openssl || return 1
+  local h
+  h="$(openssl s_client -help 2>&1 || true)"
+  [[ "$h" == *"-groups"* ]]
+}
+sni_dc_probe() {
+  # $1 域名 $2 是否额外用 openssl 验证（1/0）
+  # 输出与 sni_probe 同格式的一行：域名 结果 握手ms TLS13 X25519 H2 证书 说明（握手 ms = time_appconnect - time_connect）
+  local d="$1" use_ossl="${2:-0}" out code ver tc ta tt redir hs=0 total=0 h2=0 tls=0 kx=0 cert="bad" note="" row ok=0
+  out="$(curl -sS -o /dev/null --http2 --tlsv1.3 --connect-timeout 4 --max-time 8 \
+    -A 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36' \
+    -w '%{http_code}\t%{http_version}\t%{time_connect}\t%{time_appconnect}\t%{time_total}\t%{redirect_url}' \
+    "https://${d}/" 2>/dev/null || true)"
+  IFS=$'\t' read -r code ver tc ta tt redir <<<"$out" || true
+  code="${code:-000}"
+  if [[ "$code" == 000 ]]; then
+    note="TLS 1.3 握手失败或超时"
+  else
+    # 用了 --tlsv1.3 且没加 -k：拿到 HTTP 响应就说明协商的是 TLS 1.3，证书链也已校验
+    tls=1; kx=1; cert="ok"
+    hs="$(awk -v a="${ta:-0}" -v c="${tc:-0}" 'BEGIN{v=(a-c)*1000; if (v<0) v=0; printf "%d", v}')"
+    total="$(awk -v t="${tt:-0}" 'BEGIN{printf "%d", t*1000}')"
+    if [[ "$ver" == 2* ]]; then h2=1; fi
+    if [[ -n "$redir" || "$code" == 3* ]]; then note="跳转 ${code}${redir:+ → $redir}"
+    elif [[ "$code" != 200 ]]; then note="HTTP ${code}"
+    elif [[ "$h2" != 1 ]]; then note="无 HTTP/2（HTTP ${ver:-?}）"
+    else ok=1; note=""
+    fi
+  fi
+  if [[ "$use_ossl" == 1 && "$ok" == 1 ]]; then
+    row="$(sni_probe "$d" 2>/dev/null || true)"
+    kx="$(cut -f5 <<<"$row")"; cert="$(cut -f7 <<<"$row")"
+    if [[ "$(cut -f2 <<<"$row")" != PASS ]]; then
+      ok=0; note="openssl 复核未通过（X25519=${kx:-?} 证书=${cert:-?}）"
+    fi
+  fi
+  # 第 9、10 列（总耗时 ms、HTTP 状态码）是追加列，sni_select / 缓存只读前 8 列
+  if [[ "$ok" == 1 ]]; then
+    printf '%s\tPASS\t%s\t1\t%s\t1\t%s\t%s\t%s\t%s\n' "$d" "$hs" "${kx:-1}" "$cert" "$note" "$total" "$code"
+  else
+    printf '%s\tFAIL\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$d" "$hs" "$tls" "${kx:-0}" "$h2" "$cert" "$note" "$total" "$code"
+  fi
+}
+sni_dc_probe_list() {
+  # $1 是否用 openssl 复核；其余参数为域名。并发实测，PASS 按 TLS 握手耗时升序（相同再按总耗时）在前，结果追加到 SNI_ROWS 并打印到 stderr
+  local use_ossl="$1" d f i=0 dir line
+  local -a rows=() passed=() failed=() sorted=()
+  shift
+  (( $# )) || return 0
+  dir="$(mktemp -d 2>/dev/null || mktemp -d /tmp/sni-dc.XXXXXX)"
+  for d in "$@"; do
+    i=$((i + 1))
+    ( sni_dc_probe "$d" "$use_ossl" >"$dir/$(printf '%03d' "$i").tsv" 2>/dev/null ) &
+  done
+  wait || true
+  for f in "$dir"/*.tsv; do
+    if [[ -s "$f" ]]; then rows+=("$(head -n 1 "$f")"); fi
+  done
+  rm -rf "$dir"
+  for line in "${rows[@]+"${rows[@]}"}"; do
+    if [[ "$(cut -f2 <<<"$line")" == PASS ]]; then passed+=("$line"); else failed+=("$line"); fi
+  done
+  if (( ${#passed[@]} )); then
+    while IFS= read -r line; do sorted+=("$line"); done < <(printf '%s\n' "${passed[@]}" | sort -t$'\t' -k3,3n -k9,9n)
+  fi
+  printf '  %-28s %-6s %-9s %-9s %-6s %s\n' "域名" "结果" "TLS握手" "总耗时" "状态" "说明" >&2
+  for line in "${sorted[@]+"${sorted[@]}"}" "${failed[@]+"${failed[@]}"}"; do
+    [[ -n "$line" ]] || continue
+    # 用 cut 取列：read -a 会把连续制表符（空的“说明”列）合并，导致错位
+    printf '  %-28s %-6s %-9s %-9s %-6s %s\n' "$(cut -f1 <<<"$line")" "$(cut -f2 <<<"$line")" "$(cut -f3 <<<"$line")ms" \
+      "$(cut -f9 <<<"$line")ms" "$(cut -f10 <<<"$line")" "$(cut -f8 <<<"$line")" >&2
+    SNI_ROWS+=("$line")
+  done
+  if (( ${#sorted[@]} )); then
+    SNI_DC_BEST="${sorted[0]%%$'\t'*}"
+    SNI_DC_BEST_MS="$(cut -f3 <<<"${sorted[0]}")"
+    SNI_DC_BEST_TOTAL="$(cut -f9 <<<"${sorted[0]}")"
+  fi
+  return 0
+}
+sni_dc_pick() {
+  # 识别机房 → 先实测同网络候选，全部不可用再实测通用候选 → 最快的写入 SNI_DC_BEST
+  # 同时填好 SNI_ROWS 供 sni_select / 缓存使用；过程输出到 stderr；都失败时 SNI_DC_BEST 为空，调用方回退原有逻辑
+  local d use_ossl=0 what
+  local -a list=() generic=()
+  SNI_DC_BEST=""; SNI_DC_BEST_MS=""; SNI_DC_BEST_TOTAL=""; SNI_ROWS=(); SNI_BEST=""
+  if ! sni_curl_tls13_ok; then
+    echo "本机 curl 不支持 --tlsv1.3，跳过按机房自动选择 SNI。" >&2
+    return 0
+  fi
+  if sni_openssl_ok; then use_ossl=1; fi
+  what="TLS 1.3 + HTTP/2 + 首页 200 不跳转"
+  if (( use_ossl )); then what+=" + X25519 + 证书"; fi
+  sni_detect_provider
+  echo "检测到 VPS 所在机房 / 云厂商：${SNI_PROVIDER_NAME}${SNI_PROVIDER_INFO:+（$SNI_PROVIDER_INFO）}" >&2
+  for d in $(sni_provider_candidates "$SNI_PROVIDER"); do
+    if valid_domain "$d"; then list+=("$d"); fi
+  done
+  for d in $(sni_generic_candidates); do
+    if valid_domain "$d" && [[ " ${list[*]+"${list[*]}"} " != *" $d "* ]]; then generic+=("$d"); fi
+  done
+  if (( ${#list[@]} )); then
+    echo "实测 ${#list[@]} 个同网络候选（$what）：" >&2
+    sni_dc_probe_list "$use_ossl" "${list[@]}"
+    [[ -n "$SNI_DC_BEST" ]] || echo "同网络候选都没有通过验证，改测通用候选。" >&2
+  fi
+  if [[ -z "$SNI_DC_BEST" ]]; then
+    echo "实测 ${#generic[@]} 个通用候选（$what）：" >&2
+    sni_dc_probe_list "$use_ossl" "${generic[@]}"
+  fi
+  if [[ -n "$SNI_DC_BEST" ]]; then
+    SNI_BEST="$SNI_DC_BEST"
+    SNI_REGION="dc:${SNI_PROVIDER:-generic}"
+    echo "按机房选择的 Reality SNI：$SNI_DC_BEST（TLS 握手 ${SNI_DC_BEST_MS}ms，总耗时 ${SNI_DC_BEST_TOTAL}ms，HTTP 200 + h2 + TLS 1.3，厂商：$SNI_PROVIDER_NAME）" >&2
+  else
+    echo "按机房的候选都没有通过验证。" >&2
+  fi
+  return 0
+}
+sni_dc_enabled() {
+  case "${SB_SNI_AUTO:-1}" in 0|no|false|off) return 1 ;; esac
+  return 0
+}
+sni_auto_pick_dc() {
+  # --sni auto / 修改 SNI 的 auto：先按机房选，失败再走原有的按出口地区扫描（sni_auto_pick）
+  if sni_dc_enabled; then
+    sni_dc_pick
+    if [[ -n "$SNI_DC_BEST" ]]; then
+      sni_save_cache
+      echo "已自动选择 SNI：$SNI_DC_BEST" >&2
+      printf '%s' "$SNI_DC_BEST"
+      return 0
+    fi
+    echo "回退到按出口地区扫描。" >&2
+  fi
+  sni_auto_pick
+}
+cmd_scan_sni_dc() {
+  # sb scan-sni --dc [--provider aws] [--auto]
+  sni_dc_pick
+  sni_save_cache
+  if [[ -z "$SNI_DC_BEST" ]]; then
+    echo "没有找到可用的同机房 SNI，可改用 $(self_cmd) scan-sni 按地区扫描。" >&2
+    if opt_bool auto; then exit 1; fi
+    return 0
+  fi
+  if opt_bool auto; then printf '%s\n' "$SNI_DC_BEST"; fi
+  return 0
+}
+
 reality_suggest_sni() {
-  # 仅交互模式调用：SNI 保持默认 www.bing.com 时，建议按本机出口地区扫描，改用握手最快且通过验证的域名
+  # 仅交互模式调用：SNI 保持默认 www.bing.com 时，建议先按 VPS 所在机房 / 云厂商选同网络 SNI，
+  # 没有可用的再按本机出口地区扫描，改用握手最快且通过验证的域名
   # $1：变量名；扫描失败或用户拒绝时保持原值（-y / --sni 指定时不会走到这里）
   local __var="$1" ans
   echo "提示：Reality 服务端处理每个新连接都要和 SNI 目标站握手，目标站离本机越近，首包延迟越低。"
-  read -r -p "是否按本机出口地区扫描，并改用最快的已验证 SNI？[Y/n]: " ans || ans=n
+  read -r -p "是否按本机所在机房 / 云厂商（再按出口地区）自动选择最快的已验证 SNI？[Y/n]: " ans || ans=n
   case "${ans,,}" in n|no) echo "保持 www.bing.com。"; return 0 ;; esac
+  if sni_dc_enabled; then
+    sni_dc_pick
+    if [[ -n "$SNI_DC_BEST" ]]; then
+      sni_save_cache
+      printf -v "$__var" '%s' "$SNI_DC_BEST"
+      echo "已改用同机房最快的已验证 SNI：$SNI_DC_BEST"
+      return 0
+    fi
+    echo "回退到按出口地区扫描。"
+  fi
   if ! ( sni_need_openssl ) 2>/dev/null; then
     echo "本机 openssl 不支持 TLS 1.3 / X25519 验证，跳过扫描，保持 www.bing.com。"
     return 0
@@ -2240,15 +2551,27 @@ add_reality() {
   ask_tag tag reality
   ask_port port "TCP 端口" "$(free_port 443 tcp)" tcp
   sni="$(optv sni)"
+  # 手动覆盖：--sni 优先，其次环境变量 SB_REALITY_SNI
+  [[ -n "$sni" ]] || sni="${SB_REALITY_SNI:-}"
   if [[ -z "$sni" ]]; then
-    if (( NONINT )); then sni="www.bing.com"; else
+    if (( NONINT )); then
+      # -y：按 VPS 所在机房自动选（SB_SNI_AUTO=0 关闭）；识别或验证都失败时保持原来的 www.bing.com
+      sni=""
+      if sni_dc_enabled; then
+        sni_dc_pick
+        sni="$SNI_DC_BEST"
+        if [[ -n "$sni" ]]; then sni_save_cache; fi
+      fi
+      [[ -n "$sni" ]] || sni="www.bing.com"
+      echo "Reality SNI：$sni" >&2
+    else
       SNI_ROWS=()
       sni_interactive sni
       # 交互模式下仍是默认 www.bing.com（且没有做过扫描）时，建议扫描并改用最快的已验证 SNI
       if [[ "$sni" == www.bing.com ]] && (( ${#SNI_ROWS[@]} == 0 )); then reality_suggest_sni sni; fi
     fi
   elif [[ "$sni" == auto || "$sni" == scan ]]; then
-    sni="$(sni_auto_pick)"
+    sni="$(sni_auto_pick_dc)"
   fi
   sni="${sni#"${sni%%[![:space:]]*}"}"; sni="${sni%"${sni##*[![:space:]]}"}"
   sni="${sni#https://}"; sni="${sni#http://}"; sni="${sni%%/*}"; sni="${sni%%:*}"
@@ -3870,7 +4193,7 @@ cmd_sni() {
     echo "节点 $tag 当前 SNI：$cur"
     sni_interactive new
   elif [[ "$new" == auto || "$new" == scan ]]; then
-    new="$(sni_auto_pick)"
+    new="$(sni_auto_pick_dc)"
   fi
   new="${new#"${new%%[![:space:]]*}"}"; new="${new%"${new##*[![:space:]]}"}"
   new="${new#https://}"; new="${new#http://}"; new="${new%%/*}"; new="${new%%:*}"
@@ -5439,7 +5762,7 @@ singbox-manager ${SCRIPT_VERSION}
   trojan|add-trojan 添加 Trojan 节点（TLS + 密码）
   add <协议> [选项] 添加节点（可脚本化）：reality|vless-reality|vless|hy2|tuic|anytls|trojan|ss|vmess|argo|tg|xray
   argo [add|list|url|log|remove]  管理 Argo（Cloudflare Tunnel）节点
-  scan-sni [选项]  Reality SNI 扫描：--region 地区 / --category 分类 / --list 列表 / --file 文件 / --auto
+  scan-sni [选项]  Reality SNI 扫描：--dc 按机房 / --region 地区 / --category 分类 / --list 列表 / --file 文件 / --auto
   add-all          新增全部 8 类节点并输出 v2rayNG / NekoBox 两组 Base64 导入内容
   bbr [status|reset|tfo [名称|all]] TCP BBR + fq + TCP Fast Open 等内核参数（写入 /etc/sysctl.d/99-custom.conf）；status 查看，reset 恢复，tfo 列出或开启已有节点的 tcp_fast_open
   mux [status|on|off|padding|client]  多路复用（Multiplex）与 TCP Fast Open：VMess / VLESS（无 Vision）/ Trojan / Shadowsocks
@@ -5469,7 +5792,10 @@ singbox-manager ${SCRIPT_VERSION}
   -y, --yes, --non-interactive   不提问，没给的参数用默认值
   --tag / --name <名称>          节点名称（默认自动生成，如 reality-1）
   --port <端口>                  端口（默认自动选空闲端口）
-  --sni <域名|auto>              Reality SNI；auto = 按出口地区扫描后自动选最快的（-y 且不给 --sni 时固定用 www.bing.com）
+  --sni <域名|auto>              Reality SNI；auto = 先按 VPS 所在机房 / 云厂商选同网络最快的，失败再按出口地区扫描
+                                 （-y 且不给 --sni 时也按机房自动选，失败用 www.bing.com；SB_SNI_AUTO=0 关闭，
+                                 SB_REALITY_SNI=域名 手动指定）
+  --provider <aws|gcp|azure|…>   跳过 IP 识别，直接按指定云厂商选 SNI（也可用环境变量 SB_SNI_PROVIDER）
   --up-mbps / --down-mbps <N>    Hysteria2 服务端带宽上限（不给时默认 ignore_client_bandwidth，客户端用 BBR）
   --client-bandwidth             Hysteria2 尊重客户端自己声明的带宽（旧行为，Brutal 拥塞控制）
   --no-bbr                       install 时不自动应用 BBR / sysctl 调优
@@ -5501,6 +5827,7 @@ singbox-manager ${SCRIPT_VERSION}
   $(self_cmd) add argo --proto vless --token <TOKEN> --domain argo.example.com -y
   $(self_cmd) scan-sni --region JP
   $(self_cmd) scan-sni --category dev --auto
+  $(self_cmd) scan-sni --dc
 TXT
 }
 add_single_inbound() {
