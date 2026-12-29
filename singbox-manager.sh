@@ -13,7 +13,7 @@ set -Eeuo pipefail
 umask 077
 trap 'echo "脚本异常退出（第 ${LINENO} 行：${BASH_COMMAND}，退出码 $?）" >&2' ERR
 
-SCRIPT_VERSION="2026.12.29.01"
+SCRIPT_VERSION="2026.12.30.01"
 MARK="# @bossangs-singbox-manager"
 XRAY_MARK="# @bossangs-singbox-xray"
 XRAY_USER="singbox-xray"
@@ -5739,6 +5739,711 @@ watchdog_menu() {
     pause
   done
 }
+# ---------- 导入 Clash / mihomo 配置（转换为 sing-box 出站） ----------
+# 读取 Clash / mihomo 的 YAML（完整配置或订阅），也接受 Base64 / 纯文本的分享链接列表；
+# 把节点转换成 sing-box 出站（WireGuard 转成 endpoint），按节点名命名，再加上 selector「proxy」和 urltest「auto」。
+# 默认合并进本机 /etc/sing-box/config.json：只增加出站，入站和原有路由不动（--route 可让指定入站走 proxy）；
+# --output 文件 则生成一份独立的客户端配置（mixed 入站 127.0.0.1:2080），不碰本机配置。
+CLASH_META="$DATA/clash-import.json"
+YQ_BIN="/usr/local/bin/singbox-yq"
+CLASH_RESERVED_TAGS=(proxy auto direct block mixed-in)
+CLASH_YAML_TOOL=""
+CLASH_SOURCE_KIND=""
+CLASH_WORK=""
+clash_yq_arch() {
+  # uname -m -> mikefarah/yq 发布文件里的架构名
+  case "$(uname -m)" in
+    x86_64|amd64) echo amd64 ;;
+    aarch64|arm64) echo arm64 ;;
+    i386|i486|i586|i686|x86) echo 386 ;;
+    armv7*|armv6*|armv5*|armhf) echo arm ;;
+    riscv64) echo riscv64 ;;
+    loongarch64|loong64) echo loong64 ;;
+    s390x) echo s390x ;;
+    ppc64le) echo ppc64le ;;
+    *) return 1 ;;
+  esac
+}
+clash_install_yq() {
+  # 没有 yq / PyYAML 时，下载 mikefarah/yq 官方单文件程序到 $YQ_BIN（不覆盖系统里已有的 yq）
+  local arch tmp url
+  have curl || die "缺少 curl，无法下载 yq。先运行：$(self_cmd) install"
+  arch="$(clash_yq_arch)" || die "不认识的 CPU 架构：$(uname -m)，无法自动安装 yq。请手动安装 yq（mikefarah 版）或 python3-yaml 后重试"
+  url="https://github.com/mikefarah/yq/releases/latest/download/yq_linux_${arch}"
+  tmp="$(mktemp)"
+  echo "未找到 YAML 解析工具，正在下载 yq：$url"
+  if ! curl -fL --retry 2 --connect-timeout 15 --max-time 180 -o "$tmp" "$url"; then
+    rm -f "$tmp"
+    die "下载 yq 失败。可以手动安装：apt-get install -y python3-yaml / dnf install -y python3-pyyaml / apk add yq，然后重试"
+  fi
+  chmod 755 "$tmp"
+  if [[ "$("$tmp" --version 2>/dev/null || true)" != *mikefarah* ]]; then
+    rm -f "$tmp"
+    die "下载的 yq 无法在本机运行"
+  fi
+  install -m 755 "$tmp" "$YQ_BIN"
+  rm -f "$tmp"
+  echo "已安装 $YQ_BIN（$("$YQ_BIN" --version 2>/dev/null)）"
+}
+clash_yaml_to_json() {
+  # $1：YAML 文件 → $2：JSON 文件。依次尝试：yq（mikefarah 版 / Python 版）、python3 + PyYAML、自动下载的 singbox-yq
+  # 成功时把用到的工具记在 CLASH_YAML_TOOL（所以不能在 $( ) 子 shell 里调用）
+  local f="$1" o="$2" y
+  for y in "$(command -v yq 2>/dev/null || true)" "$YQ_BIN"; do
+    [[ -n "$y" && -x "$y" ]] || continue
+    if [[ "$("$y" --version 2>&1 || true)" == *mikefarah* ]]; then
+      if "$y" -o=json eval 'explode(.)' "$f" >"$o" 2>/dev/null && jq -e . "$o" >/dev/null 2>&1; then
+        CLASH_YAML_TOOL="$y"; return 0
+      fi
+    elif "$y" -c '.' "$f" >"$o" 2>/dev/null && jq -e . "$o" >/dev/null 2>&1; then
+      # kislyuk/yq（Python 版，jq 语法）
+      CLASH_YAML_TOOL="$y"; return 0
+    fi
+  done
+  if have python3 && python3 -c 'import yaml' >/dev/null 2>&1; then
+    if python3 -c 'import json,sys,yaml
+with open(sys.argv[1], "rb") as fh:
+    data = yaml.safe_load(fh)
+json.dump(data, sys.stdout, ensure_ascii=False, default=str)' "$f" >"$o" 2>/dev/null && jq -e . "$o" >/dev/null 2>&1; then
+      CLASH_YAML_TOOL="python3 + PyYAML"; return 0
+    fi
+    CLASH_YAML_TOOL="python3 + PyYAML"
+    return 1
+  fi
+  if [[ -x "$YQ_BIN" ]]; then CLASH_YAML_TOOL="$YQ_BIN"; return 1; fi
+  [[ "${CLASH_NO_INSTALL:-0}" == 1 ]] && return 1
+  clash_install_yq >&2
+  CLASH_YAML_TOOL="$YQ_BIN"
+  "$YQ_BIN" -o=json eval 'explode(.)' "$f" >"$o" 2>/dev/null && jq -e . "$o" >/dev/null 2>&1
+}
+clash_fetch_source() {
+  # $1：本地文件或 http(s) 订阅地址；$2：保存到的文件
+  local src="$1" dst="$2"
+  if [[ "$src" =~ ^https?:// ]]; then
+    have curl || die "缺少 curl，无法下载订阅"
+    echo "正在下载订阅：${src%%\?*}"
+    # 用 clash.meta 的 UA，订阅服务才会返回 Clash YAML
+    curl -fsSL --retry 2 --connect-timeout 15 --max-time 120 --max-filesize 20971520 -A 'clash.meta' -o "$dst" "$src" \
+      || die "下载订阅失败（请确认地址可以访问）"
+  else
+    [[ -f "$src" && -r "$src" ]] || die "找不到文件：$src"
+    cp "$src" "$dst"
+  fi
+  [[ -s "$dst" ]] || die "内容为空：$src"
+}
+clash_jq_convert() {
+  # 输入：Clash proxies 数组（JSON）；输出：每个节点一项
+  #   {name, ok:true, kind:"outbound"|"endpoint", out, helpers:[辅助出站], warns:[], detour}
+  #   {name, ok:false, reason}
+  cat <<'JQ'
+def str: if . == null then "" else tostring end;
+def truthy: . == true or . == "true" or . == 1 or . == "1";
+def nonempty: . != null and . != "";
+def toport: if type == "number" then floor elif type == "string" and test("^[0-9]+$") then tonumber else null end;
+def secs: if type == "number" then "\(.)s" elif type == "string" and test("^[0-9]+$") then "\(.)s" elif type == "string" and . != "" then . else null end;
+def mbps:
+  if type == "number" then .
+  elif type == "string" then
+    (ascii_downcase | gsub("\\s"; "")) as $s
+    | ([$s | capture("^(?<n>[0-9.]+)(?<u>[a-z]*)$")?][0]) as $m
+    | if $m == null then null
+      else ($m.n | tonumber) as $n
+      | if ($m.u | test("^g")) then $n * 1000 elif ($m.u | test("^k")) then $n / 1000 else $n end
+      end
+  else null end
+  | if . == null then null else (if . < 1 then 1 else floor end) end;
+def listify: if . == null then [] elif type == "array" then map(tostring) elif type == "string" then (split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))) else [tostring] end;
+def b64bytes:
+  ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/") as $a
+  | [ (gsub("-"; "+") | gsub("_"; "/") | sub("=+$"; "") | explode[] | [.] | implode) as $c | ($a | index($c)) ]
+  | if any(. == null) then null
+    else [ .[] | [ (./32|floor)%2, (./16|floor)%2, (./8|floor)%2, (./4|floor)%2, (./2|floor)%2, .%2 ][] ] as $bits
+    | [ range(0; ($bits | length / 8 | floor)) as $i | reduce $bits[$i*8:$i*8+8][] as $b (0; . * 2 + $b) ]
+    end;
+def reserved:
+  if . == null or . == "" then null
+  elif type == "array" then map(tonumber? // 0)
+  elif type == "string" and test("^[0-9]+(\\s*,\\s*[0-9]+)*$") then split(",") | map(gsub("\\s"; "") | tonumber)
+  elif type == "string" then b64bytes
+  else null end;
+def fail($r): {ok:false, reason:$r};
+def tlsobj($sni):
+  . as $p
+  | {enabled:true, server_name:(($sni // $p.servername // $p.sni // $p.server) | str)}
+  + (if ($p["skip-cert-verify"] | truthy) and ($p["reality-opts"] == null) then {insecure:true} else {} end)
+  + (($p.alpn | listify) as $al | if ($al | length) > 0 then {alpn:$al} else {} end)
+  + (($p["client-fingerprint"] | str | ascii_downcase) as $fp
+     | if $fp != "" and $fp != "none" then {utls:{enabled:true, fingerprint:$fp}}
+       elif $p["reality-opts"] != null then {utls:{enabled:true, fingerprint:"chrome"}}
+       else {} end)
+  + (if $p["reality-opts"] != null then
+       {reality:{enabled:true, public_key:($p["reality-opts"]["public-key"] | str), short_id:($p["reality-opts"]["short-id"] | str)}}
+     else {} end)
+  + (if ($p["ech-opts"].enable | truthy) then
+       {ech:({enabled:true} + (if ($p["ech-opts"].config | nonempty) then
+                                 {config:["-----BEGIN ECH CONFIGS-----", ($p["ech-opts"].config | str), "-----END ECH CONFIGS-----"]}
+                               else {} end))}
+     else {} end);
+def tlswarns:
+  [ (if (.fingerprint | nonempty) then "忽略证书指纹锁定 fingerprint（sing-box 无对应字段）" else empty end),
+    (if (.ca | nonempty) or (.["ca-str"] | nonempty) then "忽略自定义 CA（ca / ca-str）" else empty end) ];
+def wspath:
+  # Xray 风格的 path?ed=2048 → max_early_data
+  (.path // "/" | str) as $raw
+  | ([$raw | capture("^(?<p>[^?]*)\\?(?:.*&)?ed=(?<ed>[0-9]+)")?][0]) as $m
+  | if $m != null then {path:(if $m.p == "" then "/" else $m.p end), ed:($m.ed | tonumber)} else {path:(if $raw == "" then "/" else $raw end), ed:null} end;
+def strmap: if type == "object" then with_entries(.value |= (if type == "array" then (.[0] // "" | tostring) else tostring end)) else {} end;
+def transport:
+  # 返回 {ok, transport?, warns, reason?}
+  . as $p
+  | ($p.network // "tcp" | str | ascii_downcase) as $net
+  | if $net == "" or $net == "tcp" or $net == "raw" then {ok:true, warns:[]}
+    elif $net == "ws" then
+      ($p["ws-opts"] // {}) as $w
+      | ($w | wspath) as $wp
+      | ($w.headers | strmap) as $h
+      | if ($w["v2ray-http-upgrade"] | truthy) then
+          {ok:true, warns:[], transport:({type:"httpupgrade", path:$wp.path}
+            + (if ($h.Host // $h.host) != null then {host:($h.Host // $h.host)} else {} end)
+            + (($h | del(.Host, .host)) as $o | if ($o | length) > 0 then {headers:$o} else {} end))}
+        else
+          {ok:true, warns:[], transport:({type:"ws", path:$wp.path}
+            + (if ($h | length) > 0 then {headers:$h} else {} end)
+            + (($w["max-early-data"] | toport) // $wp.ed) as $ed
+              | (if $ed != null and $ed > 0 then {max_early_data:$ed, early_data_header_name:($w["early-data-header-name"] // "Sec-WebSocket-Protocol" | str)} else {} end))}
+        end
+    elif $net == "grpc" then
+      {ok:true, warns:[], transport:{type:"grpc", service_name:(($p["grpc-opts"] // {})["grpc-service-name"] | str)}}
+    elif $net == "h2" then
+      ($p["h2-opts"] // {}) as $o
+      | {ok:true, warns:[], transport:({type:"http"}
+          + (($o.host | listify) as $hh | if ($hh | length) > 0 then {host:$hh} else {} end)
+          + (if ($o.path | nonempty) then {path:($o.path | str)} else {} end))}
+    elif $net == "http" then
+      ($p["http-opts"] // {}) as $o
+      | ($o.headers // {}) as $hd
+      | {ok:true, warns:["network: http（TCP + HTTP 伪装）在 sing-box 里按 HTTP 传输处理，服务端若是 Xray/V2Ray 的 TCP HTTP 伪装头可能连不上"],
+         transport:({type:"http"}
+          + (if ($o.method | nonempty) then {method:($o.method | str)} else {} end)
+          + (($o.path | listify) as $pp | if ($pp | length) > 0 then {path:$pp[0]} else {} end)
+          + ((($hd.Host // $hd.host) | listify) as $hh | if ($hh | length) > 0 then {host:$hh} else {} end)
+          + (($hd | del(.Host, .host) | strmap) as $x | if ($x | length) > 0 then {headers:$x} else {} end))}
+    elif $net == "xhttp" or $net == "splithttp" then {ok:false, reason:"sing-box 不支持 XHTTP 传输"}
+    else {ok:false, reason:"不支持的传输方式 network=\($net)"} end;
+def common:
+  (if (.tfo | truthy) then {tcp_fast_open:true} else {} end)
+  + (if (.mptcp | truthy) then {tcp_multi_path:true} else {} end);
+def smux:
+  (.smux // {}) as $m
+  | if ($m.enabled | truthy) then
+      {multiplex:({enabled:true}
+        + (if ($m.protocol | nonempty) then {protocol:($m.protocol | str)} else {} end)
+        + (if ($m["max-connections"] | toport) != null then {max_connections:($m["max-connections"] | toport)} else {} end)
+        + (if ($m["min-streams"] | toport) != null then {min_streams:($m["min-streams"] | toport)} else {} end)
+        + (if ($m["max-streams"] | toport) != null then {max_streams:($m["max-streams"] | toport)} else {} end)
+        + (if ($m.padding | truthy) then {padding:true} else {} end)
+        + (($m["brutal-opts"] // {}) as $b | if ($b.enabled | truthy) then
+             {brutal:{enabled:true, up_mbps:(($b.up | mbps) // 0), down_mbps:(($b.down | mbps) // 0)}} else {} end))}
+    else {} end;
+def base:
+  {server:(.server | str), server_port:(.port | toport)};
+def conv:
+  . as $p
+  | ($p.type // "" | str | ascii_downcase) as $t
+  | ($p.name // "" | str) as $name
+  | (if ($p.server | str) == "" then fail("缺少 server")
+     elif ($t != "wireguard" and $t != "hysteria2" and $t != "hysteria" and ($p.port | toport) == null) then fail("缺少或无效的 port")
+     elif $t == "ss" or $t == "shadowsocks" then
+       (if ($p.plugin // "" | str) == "" then {ok:true, warns:[]}
+        elif ($p.plugin | test("^(simple-)?obfs$")) then
+          ($p["plugin-opts"] // {}) as $o
+          | {ok:true, warns:[], plugin:"obfs-local", plugin_opts:("obfs=\($o.mode // "http" | str)" + (if ($o.host | nonempty) then ";obfs-host=\($o.host)" else "" end))}
+        elif $p.plugin == "v2ray-plugin" then
+          ($p["plugin-opts"] // {}) as $o
+          | if (($o.mode // "websocket") | str) != "websocket" then {ok:false, reason:"v2ray-plugin 只支持 websocket 模式"}
+            else {ok:true, warns:[], plugin:"v2ray-plugin",
+                  plugin_opts:(["mode=websocket"]
+                    + (if ($o.tls | truthy) then ["tls"] else [] end)
+                    + (if ($o.host | nonempty) then ["host=\($o.host)"] else [] end)
+                    + (if ($o.path | nonempty) then ["path=\($o.path)"] else [] end)
+                    + ["mux=\(if ($o.mux | truthy) then 1 else 0 end)"] | join(";"))}
+            end
+        elif $p.plugin == "shadow-tls" then
+          ($p["plugin-opts"] // {}) as $o
+          | {ok:true, warns:[], shadowtls:({type:"shadowtls", server:($p.server | str), server_port:($p.port | toport),
+               version:(($o.version | toport) // 2),
+               tls:({enabled:true, server_name:($o.host // $p.server | str)}
+                    + (($p["client-fingerprint"] | str | ascii_downcase) as $fp | if $fp != "" and $fp != "none" then {utls:{enabled:true, fingerprint:$fp}} else {} end)
+                    + (($o.alpn | listify) as $al | if ($al | length) > 0 then {alpn:$al} else {} end))}
+             + (if ($o.password | nonempty) then {password:($o.password | str)} else {} end))}
+        else {ok:false, reason:"sing-box 不支持 Shadowsocks 插件 \($p.plugin)"} end) as $pl
+       | if ($pl.ok | not) then $pl
+         else
+           {ok:true, kind:"outbound", warns:$pl.warns,
+            out:({type:"shadowsocks", method:($p.cipher // $p.method | str), password:($p.password | str)}
+                 + (if $pl.shadowtls then {} else base end)
+                 + (if $pl.plugin then {plugin:$pl.plugin, plugin_opts:$pl.plugin_opts} else {} end)
+                 + (if ($p["udp-over-tcp"] | truthy) then {udp_over_tcp:{enabled:true, version:(($p["udp-over-tcp-version"] | toport) // 1)}} else {} end)
+                 + (if $p.udp == false then {network:"tcp"} else {} end)
+                 + common + smux),
+            helpers:(if $pl.shadowtls then [$pl.shadowtls + common] else [] end)}
+         end
+     elif $t == "vmess" then
+       ($p | transport) as $tr
+       | if ($tr.ok | not) then fail($tr.reason)
+         else {ok:true, kind:"outbound", warns:($tr.warns + (if ($p.tls | truthy) then ($p | tlswarns) else [] end)),
+           out:({type:"vmess"} + base + {uuid:($p.uuid | str), security:($p.cipher // "auto" | str), alter_id:(($p.alterId // $p.aid) | toport // 0)}
+                + (if ($p.tls | truthy) then {tls:($p | tlsobj($p.servername))} else {} end)
+                + (if $tr.transport then {transport:$tr.transport} else {} end)
+                + (if ($p["packet-encoding"] | nonempty) then {packet_encoding:($p["packet-encoding"] | str)} elif ($p.xudp | truthy) then {packet_encoding:"xudp"} else {} end)
+                + (if ($p["global-padding"] | truthy) then {global_padding:true} else {} end)
+                + (if ($p["authenticated-length"] | truthy) then {authenticated_length:true} else {} end)
+                + (if $p.udp == false then {network:"tcp"} else {} end)
+                + common + smux)}
+         end
+     elif $t == "vless" then
+       ($p | transport) as $tr
+       | ($p.encryption // "" | str) as $enc
+       | if ($tr.ok | not) then fail($tr.reason)
+         elif $enc != "" and $enc != "none" then fail("sing-box 不支持 VLESS encryption=\($enc)")
+         else {ok:true, kind:"outbound", warns:($tr.warns + (if ($p.tls | truthy) then ($p | tlswarns) else [] end)),
+           out:({type:"vless"} + base + {uuid:($p.uuid | str)}
+                + (if ($p.flow | nonempty) then {flow:($p.flow | str)} else {} end)
+                + (if ($p.tls | truthy) or $p["reality-opts"] != null then {tls:($p | tlsobj($p.servername))} else {} end)
+                + (if $tr.transport then {transport:$tr.transport} else {} end)
+                + (if ($p["packet-encoding"] | nonempty) then {packet_encoding:($p["packet-encoding"] | str)} else {} end)
+                + (if $p.udp == false then {network:"tcp"} else {} end)
+                + common + smux)}
+         end
+     elif $t == "trojan" then
+       ($p | transport) as $tr
+       | if ($tr.ok | not) then fail($tr.reason)
+         elif (($p["ss-opts"] // {}).enabled | truthy) then fail("sing-box 不支持 trojan-go 的 ss-opts")
+         else {ok:true, kind:"outbound", warns:($tr.warns + ($p | tlswarns)),
+           out:({type:"trojan"} + base + {password:($p.password | str), tls:($p | tlsobj($p.sni))}
+                + (if $tr.transport then {transport:$tr.transport} else {} end)
+                + (if $p.udp == false then {network:"tcp"} else {} end)
+                + common + smux)}
+         end
+     elif $t == "hysteria2" or $t == "hy2" then
+       ($p.ports // $p.mport // "" | str | gsub("\\s"; "")) as $ports
+       | ([ $ports | split(",")[] | select(. != "") | gsub("-"; ":") | if test(":") then . else "\(.):\(.)" end ]) as $sp
+       | ($p.obfs // "" | str) as $obfs
+       | if ($p.port | toport) == null and ($sp | length) == 0 then fail("缺少 port / ports")
+         elif $obfs != "" and $obfs != "salamander" then fail("不支持的 Hysteria2 obfs：\($obfs)")
+         else {ok:true, kind:"outbound", warns:($p | tlswarns),
+           out:({type:"hysteria2", server:($p.server | str)}
+                + (if ($p.port | toport) != null then {server_port:($p.port | toport)} else {} end)
+                + (if ($sp | length) > 0 then {server_ports:$sp} else {} end)
+                + (if ($p["hop-interval"] | secs) != null then {hop_interval:($p["hop-interval"] | secs)} else {} end)
+                + {password:($p.password // $p.auth | str)}
+                + (if ($p.up | mbps) != null then {up_mbps:($p.up | mbps)} else {} end)
+                + (if ($p.down | mbps) != null then {down_mbps:($p.down | mbps)} else {} end)
+                + (if $obfs == "salamander" then {obfs:{type:"salamander", password:($p["obfs-password"] | str)}} else {} end)
+                + {tls:($p | tlsobj($p.sni))})}
+         end
+     elif $t == "hysteria" then
+       ($p.ports // "" | str | gsub("\\s"; "")) as $ports
+       | ([ $ports | split(",")[] | select(. != "") | gsub("-"; ":") | if test(":") then . else "\(.):\(.)" end ]) as $sp
+       | if ($p.protocol // "udp" | str) != "udp" then fail("Hysteria v1 只支持 udp 协议（不支持 \($p.protocol)）")
+         elif ($p.port | toport) == null and ($sp | length) == 0 then fail("缺少 port / ports")
+         else {ok:true, kind:"outbound", warns:($p | tlswarns),
+           out:({type:"hysteria", server:($p.server | str)}
+                + (if ($p.port | toport) != null then {server_port:($p.port | toport)} else {} end)
+                + (if ($sp | length) > 0 then {server_ports:$sp} else {} end)
+                + {up_mbps:(($p.up | mbps) // 10), down_mbps:(($p.down | mbps) // 50)}
+                + (if (($p["auth-str"] // $p.auth_str) | nonempty) then {auth_str:(($p["auth-str"] // $p.auth_str) | str)} else {} end)
+                + (if ($p.obfs | nonempty) then {obfs:($p.obfs | str)} else {} end)
+                + {tls:($p | tlsobj($p.sni))})}
+         end
+     elif $t == "tuic" then
+       if ($p.token | nonempty) then fail("TUIC v4（token）不支持，只支持 TUIC v5")
+       else {ok:true, kind:"outbound", warns:($p | tlswarns),
+         out:({type:"tuic", server:($p.ip // $p.server | str), server_port:($p.port | toport), uuid:($p.uuid | str), password:($p.password | str)}
+              + (if ($p["congestion-controller"] | nonempty) then {congestion_control:($p["congestion-controller"] | str)} else {} end)
+              + (if ($p["udp-relay-mode"] | nonempty) then {udp_relay_mode:($p["udp-relay-mode"] | str)} else {} end)
+              + (if ($p["reduce-rtt"] | truthy) then {zero_rtt_handshake:true} else {} end)
+              + (if ($p["heartbeat-interval"] | toport) != null then {heartbeat:"\($p["heartbeat-interval"] | toport)ms"} else {} end)
+              + {tls:(($p | tlsobj($p.sni // $p.server)) + (if (($p | .alpn | listify) | length) == 0 then {alpn:["h3"]} else {} end)
+                      + (if ($p["disable-sni"] | truthy) then {disable_sni:true} else {} end))})}
+       end
+     elif $t == "anytls" then
+       {ok:true, kind:"outbound", warns:($p | tlswarns),
+        out:({type:"anytls"} + base + {password:($p.password | str), tls:($p | tlsobj($p.sni))}
+             + (if ($p["idle-session-check-interval"] | secs) != null then {idle_session_check_interval:($p["idle-session-check-interval"] | secs)} else {} end)
+             + (if ($p["idle-session-timeout"] | secs) != null then {idle_session_timeout:($p["idle-session-timeout"] | secs)} else {} end)
+             + (if ($p["min-idle-session"] | toport) != null then {min_idle_session:($p["min-idle-session"] | toport)} else {} end)
+             + common)}
+     elif $t == "wireguard" or $t == "wg" then
+       def cidr($bits): if . == null or . == "" then empty elif test("/") then . else "\(.)/\($bits)" end;
+       def peer($q):
+         {address:($q.server | str), port:($q.port | toport), public_key:($q["public-key"] | str),
+          allowed_ips:(($q["allowed-ips"] | listify) as $a | if ($a | length) > 0 then $a else ["0.0.0.0/0", "::/0"] end)}
+         + (if ($q["pre-shared-key"] | nonempty) then {pre_shared_key:($q["pre-shared-key"] | str)} else {} end)
+         + (($q.reserved | reserved) as $r | if $r != null and ($r | length) > 0 then {reserved:$r} else {} end)
+         + (if ($p["persistent-keepalive"] | toport) != null then {persistent_keepalive_interval:($p["persistent-keepalive"] | toport)} else {} end);
+       (if ($p.peers | type) == "array" and ($p.peers | length) > 0 then [$p.peers[] | peer(.)] else [peer($p)] end) as $peers
+       | if $p["amnezia-wg-option"] != null then fail("sing-box 不支持 AmneziaWG")
+         elif ($p["private-key"] | str) == "" then fail("缺少 private-key")
+         elif any($peers[]; .port == null or .public_key == "" or .address == "") then fail("WireGuard peer 缺少 server / port / public-key")
+         else {ok:true, kind:"endpoint", warns:[],
+           out:({type:"wireguard", address:[($p.ip | cidr(32)), ($p.ipv6 | cidr(128))], private_key:($p["private-key"] | str), peers:$peers}
+                + (if ($p.mtu | toport) != null then {mtu:($p.mtu | toport)} else {} end)
+                + (if ($p.workers | toport) != null then {workers:($p.workers | toport)} else {} end))}
+         end
+     elif $t == "socks5" or $t == "socks" then
+       if ($p.tls | truthy) then fail("sing-box 的 SOCKS5 出站不支持 TLS")
+       else {ok:true, kind:"outbound", warns:[],
+         out:({type:"socks"} + base + {version:"5"}
+              + (if ($p.username | nonempty) then {username:($p.username | str), password:($p.password | str)} else {} end)
+              + (if $p.udp == false then {network:"tcp"} else {} end) + common)}
+       end
+     elif $t == "http" then
+       {ok:true, kind:"outbound", warns:(if ($p.tls | truthy) then ($p | tlswarns) else [] end),
+        out:({type:"http"} + base
+             + (if ($p.username | nonempty) then {username:($p.username | str), password:($p.password | str)} else {} end)
+             + (if ($p.tls | truthy) then {tls:($p | tlsobj($p.sni))} else {} end)
+             + (($p.headers | strmap) as $h | if ($h | length) > 0 then {headers:$h} else {} end)
+             + common)}
+     elif $t == "naive" or $t == "naiveproxy" then
+       {ok:true, kind:"outbound", warns:($p | tlswarns),
+        out:({type:"naive"} + base + {username:($p.username | str), password:($p.password | str), tls:($p | tlsobj($p.sni))}
+             + (if ($p.quic | truthy) or ($p.protocol // "" | str) == "quic" then {quic:true} else {} end))}
+     elif $t == "" then fail("缺少 type")
+     else fail("sing-box 不支持 Clash 节点类型 \($t)") end) as $r
+  | $r + {name:$name, type:$t}
+  | if .ok then . + {detour:($p["dialer-proxy"] // "" | str), helpers:(.helpers // [])} else . end;
+[ .[] | . as $in
+  | if ($in | type) != "object" then {ok:false, name:"", type:"", reason:"不是节点（proxies 里的条目应为对象）"}
+    else ([try conv catch {ok:false, reason:"转换出错：\(.)"}] | first // {ok:false, reason:"转换出错"})
+         | if .ok then . else . + {name:($in.name // "" | tostring), type:($in.type // "" | tostring)} end
+    end ]
+JQ
+}
+clash_links_to_items() {
+  # Base64 / 纯文本分享链接列表 → 与 clash_jq_convert 相同格式的条目（复用中转用的分享链接解析）
+  local f="$1" line name lout err acc="[]" tmpe
+  tmpe="$(mktemp)"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line//$'\r'/}"
+    line="${line#"${line%%[![:space:]]*}"}"; line="${line%"${line##*[![:space:]]}"}"
+    [[ "$line" == *://* ]] || continue
+    name=""
+    if [[ "${line,,}" == vmess://* ]]; then
+      name="$(b64d "${line#*://}" | jq -r '.ps // empty' 2>/dev/null || true)"
+    elif [[ "$line" == *"#"* ]]; then
+      name="$(urldecode "${line##*#}" 2>/dev/null || true)"
+    fi
+    if lout="$( (parse_share_link "$line" >/dev/null && printf '%s' "$PARSED_OUT") 2>"$tmpe")" && [[ -n "$lout" ]]; then
+      acc="$(jq -c --argjson o "$lout" --arg n "$name" '. + [{ok:true, kind:"outbound", name:$n, type:$o.type, out:$o, helpers:[], warns:[], detour:""}]' <<<"$acc")"
+    else
+      err="$(sed 's/^错误：//' "$tmpe" | tail -n1)"
+      acc="$(jq -c --arg n "${name:-${line%%://*}}" --arg r "${err:-无法解析分享链接}" --arg t "${line%%://*}" '. + [{ok:false, name:$n, type:$t, reason:$r}]' <<<"$acc")"
+    fi
+  done <"$f"
+  rm -f "$tmpe"
+  printf '%s\n' "$acc"
+}
+clash_parse_source() {
+  # $1：已下载的源文件 → 标准输出：条目数组 JSON（见 clash_jq_convert）
+  # 先看是不是分享链接列表（不需要 YAML 工具），再按 Clash YAML 解析
+  local f="$1" json="" dec
+  CLASH_SOURCE_KIND=""
+  if ! grep -qE '^[[:space:]]*proxies[[:space:]]*:' "$f"; then
+    if grep -qE '^[[:space:]]*[A-Za-z0-9]+://' "$f"; then
+      CLASH_SOURCE_KIND="分享链接列表"
+      clash_links_to_items "$f"
+      return 0
+    fi
+    dec="$(mktemp)"
+    if b64d "$(tr -d ' \r\n\t' <"$f")" >"$dec" 2>/dev/null && grep -qE '^[[:space:]]*[A-Za-z0-9]+://' "$dec"; then
+      CLASH_SOURCE_KIND="Base64 分享链接列表"
+      clash_links_to_items "$dec"
+      rm -f "$dec"
+      return 0
+    fi
+    rm -f "$dec"
+  fi
+  if clash_yaml_to_json "$f" "$f.json" && json="$(cat "$f.json")" && jq -e 'type == "object" and (.proxies | type) == "array"' >/dev/null 2>&1 <<<"$json"; then
+    CLASH_SOURCE_KIND="Clash YAML（解析工具：$CLASH_YAML_TOOL）"
+    if jq -e '(.["proxy-providers"] // {}) | length > 0' >/dev/null 2>&1 <<<"$json"; then
+      echo "提示：配置里有 proxy-providers，没有自动下载；需要的话请直接导入它们的订阅地址。" >&2
+    fi
+    jq -c '.proxies' <<<"$json" | jq -c "$(clash_jq_convert)"
+    return 0
+  fi
+  rm -f "$f.json"
+  [[ -n "$CLASH_YAML_TOOL" ]] || die "无法解析：没有可用的 YAML 解析工具（yq / python3-yaml），内容也不是分享链接列表"
+  grep -qE '^[[:space:]]*proxies[[:space:]]*:' "$f" && die "YAML 解析失败（$CLASH_YAML_TOOL），请确认文件格式正确"
+  die "没有找到节点：既不是含 proxies 的 Clash / mihomo YAML，也不是 Base64 / 纯文本分享链接列表"
+}
+clash_check_item() {
+  # 单个节点用 sing-box check 预检；失败时输出 sing-box 的报错
+  local item="$1" tmp rc=0 msg
+  tmp="$(mktemp)"
+  jq -c '(.out | del(.detour) | . + {tag:"__node"}) as $o
+    | (.helpers | to_entries | map(.value + {tag:"__h\(.key)"})) as $h
+    | ($h | map(.tag)) as $ht
+    | (if ($h | length) > 0 then $o + {detour:$ht[0]} else $o end) as $o2
+    | if .kind == "endpoint" then {endpoints:[$o2], outbounds:$h} else {outbounds:([$o2] + $h)} end' <<<"$item" >"$tmp"
+  msg="$("$SB" check -c "$tmp" 2>&1)" || rc=$?
+  rm -f "$tmp"
+  if (( rc )); then
+    printf '%s' "$msg" | sed 's/\x1b\[[0-9;]*m//g' | tail -n1 | sed 's/^FATAL[^]]*\] *//'
+    return 1
+  fi
+  return 0
+}
+clash_build() {
+  # $1：条目数组文件；$2：已占用的标签（JSON 数组）；输出到 $3：{outbounds, endpoints, nodes, helpers, skipped, warns}
+  local items_f="$1" taken="$2" outf="$3" n i item msg checked="[]" name ok
+  n="$(jq 'length' "$items_f")"
+  local tmpc
+  tmpc="$(mktemp)"
+  echo "[]" >"$tmpc"
+  for (( i = 0; i < n; i++ )); do
+    item="$(jq -c ".[$i]" "$items_f")"
+    ok="$(jq -r '.ok' <<<"$item")"
+    if [[ "$ok" == true ]]; then
+      if ! msg="$(clash_check_item "$item")"; then
+        name="$(jq -r '.name' <<<"$item")"
+        item="$(jq -c --arg m "sing-box 校验未通过：$msg" '{ok:false, name, type, reason:$m}' <<<"$item")"
+      fi
+    fi
+    jq -c --argjson it "$item" '. + [$it]' "$tmpc" >"$tmpc.n" && mv "$tmpc.n" "$tmpc"
+  done
+  checked="$(cat "$tmpc")"; rm -f "$tmpc"
+  jq -n --argjson items "$checked" --argjson taken "$taken" '
+    def uniq_tag($base; $used):
+      if ($used | index($base)) == null then $base
+      else first(range(2; 100000) | "\($base)-\(.)" | select(. as $c | $used | index($c) == null)) end;
+    # 1) 给成功的节点分配唯一标签（按节点名；重名加 -2、-3）
+    (reduce ($items | to_entries[] | select(.value.ok)) as $e ({used:$taken, list:[]};
+        ($e.value.name | gsub("^\\s+|\\s+$"; "")) as $raw
+        | (if $raw == "" then "\($e.value.out.type)-\($e.value.out.server // ($e.value.out.peers[0].address // "node"))" else $raw end) as $base
+        | uniq_tag($base; .used) as $tag
+        | .used += [$tag]
+        | .list += [$e.value + {tag:$tag, orig:$raw}])) as $s
+    | $s.list as $ok
+    # 2) dialer-proxy → detour（指向本次导入的另一个节点；找不到就去掉并提示）
+    | (reduce $ok[] as $x ({}; if has($x.orig) then . else . + {($x.orig): $x.tag} end)) as $byname
+    | ($ok | map(
+        . as $x
+        | (if $x.detour != "" then ($byname[$x.detour] // null) else null end) as $d
+        | $x + {detour_tag:$d,
+                warns:($x.warns + (if $x.detour != "" and $d == null then ["dialer-proxy「\($x.detour)」不在导入的节点里，已忽略"] else [] end))}
+      )) as $ok2
+    # 3) 辅助出站（ShadowTLS）
+    | (reduce $ok2[] as $x ({used:$s.used, nodes:[]};
+         if ($x.helpers | length) > 0 then
+           uniq_tag("\($x.tag)-shadowtls"; .used) as $ht
+           | .used += [$ht]
+           | .nodes += [$x + {helper_tags:[$ht], helper_objs:[($x.helpers[0] + {tag:$ht} + (if $x.detour_tag then {detour:$x.detour_tag} else {} end))]}]
+         else .nodes += [$x + {helper_tags:[], helper_objs:[]}] end)) as $h
+    | $h.nodes as $nodes
+    | {
+        outbounds: ([ $nodes[] | select(.kind == "outbound")
+                      | (.out + {tag:.tag}
+                         + (if (.helper_tags | length) > 0 then {detour:.helper_tags[0]} elif .detour_tag then {detour:.detour_tag} else {} end)) ]
+                    + [ $nodes[] | .helper_objs[] ]),
+        endpoints: [ $nodes[] | select(.kind == "endpoint") | (.out + {tag:.tag} + (if .detour_tag then {detour:.detour_tag} else {} end)) ],
+        nodes: [ $nodes[] | .tag ],
+        helpers: [ $nodes[] | .helper_tags[] ],
+        converted: [ $nodes[] | {tag, type, sb:.out.type} ],
+        skipped: [ $items[] | select(.ok | not) | {name, type, reason} ],
+        warns: [ $nodes[] | .tag as $t | .warns[] | {tag:$t, warn:.} ]
+      }' >"$outf"
+}
+clash_group_objs() {
+  # $1：节点标签 JSON 数组 → selector proxy + urltest auto
+  jq -c '[{type:"selector", tag:"proxy", outbounds:(["auto"] + .), default:"auto", interrupt_exist_connections:false},
+          {type:"urltest", tag:"auto", outbounds:., url:"https://www.gstatic.com/generate_204", interval:"5m", tolerance:50}]' <<<"$1"
+}
+clash_report() {
+  # $1：clash_build 的结果文件
+  local f="$1"
+  echo
+  echo "转换成功 $(jq '.nodes | length' "$f") 个节点，跳过 $(jq '.skipped | length' "$f") 个。"
+  jq -r '.converted | group_by(.sb) | map("  \(.[0].sb)：\(length) 个") | .[]' "$f"
+  if [[ "$(jq '.warns | length' "$f")" != 0 ]]; then
+    echo "提示："
+    jq -r '.warns[] | "  - \(.tag)：\(.warn)"' "$f"
+  fi
+  if [[ "$(jq '.skipped | length' "$f")" != 0 ]]; then
+    echo "已跳过（sing-box 不支持或参数有误）："
+    jq -r '.skipped[] | "  - \(if .name == "" then "(无名称)" else .name end)\(if .type != "" then "（\(.type)）" else "" end)：\(.reason)"' "$f"
+  fi
+}
+clash_taken_tags() {
+  # 本机配置里已有、且不是上次导入的标签（加上保留名）
+  local old='{}'
+  [[ -f "$CLASH_META" ]] && old="$(cat "$CLASH_META")"
+  jq -c --argjson old "$old" --argjson res "$(printf '%s\n' "${CLASH_RESERVED_TAGS[@]}" | jq -R . | jq -sc .)" '
+    (($old.outbounds // []) + ($old.endpoints // [])) as $mine
+    | ([.inbounds[]?.tag, .outbounds[]?.tag, .endpoints[]?.tag] | map(select(. != null)) | map(select(. as $t | $mine | index($t) == null))) + $res
+    | unique' "$CONF"
+}
+clash_merge() {
+  # 合并进本机配置：删除上次导入的出站 / endpoint / 路由规则，再加入这次的；入站不动
+  local build="$1" src="$2" route_tag="$3" old='{}' grp newf meta_tmp
+  [[ -f "$CLASH_META" ]] && old="$(cat "$CLASH_META")"
+  jq -e --argjson old "$old" '
+      (($old.outbounds // []) + ($old.endpoints // [])) as $mine
+      | [.outbounds[]?.tag, .endpoints[]?.tag] | map(select(. == "proxy" or . == "auto")) | map(select(. as $t | $mine | index($t) == null)) | length == 0' "$CONF" >/dev/null \
+    || die "本机配置里已经有名为 proxy 或 auto 的出站（不是本功能导入的），为避免覆盖已停止。请先改名后再导入"
+  if [[ -n "$route_tag" ]]; then
+    jq -e --arg t "$route_tag" '[.inbounds[]? | select(.tag == $t)] | length > 0' "$CONF" >/dev/null || die "未找到入站：$route_tag"
+  fi
+  grp="$(clash_group_objs "$(jq -c '.nodes' "$build")")"
+  newf="$(mktemp)"
+  jq -c --argjson g "$grp" --arg rt "$route_tag" '{outbounds:(.outbounds + $g), endpoints:.endpoints, route_inbound:$rt}' "$build" >"$newf"
+  # 原来没有 route.final 时 sing-box 默认用第一个出站；先固定成原来的第一个，避免新增出站改变默认出口
+  # shellcheck disable=SC2016  # jq 程序，$n / $old 是 jq 变量
+  commit_jq --slurpfile n "$newf" --argjson old "$old" '
+    ($n[0]) as $n
+    | (($old.outbounds // []) + ($old.endpoints // [])) as $mine
+    | (.outbounds // []) as $ob
+    | .route = (.route // {})
+    | (if (.route.final // "") == "" then
+         ([$ob[] | select(.tag as $t | $mine | index($t) == null) | .tag][0] // "direct") as $f
+         | .route.final = $f
+         | (if ([$ob[] | select(.tag == $f)] | length) == 0 then .outbounds = ([{type:"direct", tag:$f}] + $ob) else . end)
+       else . end)
+    | .outbounds = ([.outbounds[]? | select(.tag as $t | $mine | index($t) == null)] + $n.outbounds)
+    | .endpoints = ([.endpoints[]? | select(.tag as $t | $mine | index($t) == null)] + $n.endpoints)
+    | (if (.endpoints | length) == 0 then del(.endpoints) else . end)
+    # sing-box 路由规则不能带自定义字段，按上次记录的入站识别本功能加的规则
+    | (if ($old.route_inbound // "") != "" and (.route.rules | type) == "array" then
+         .route.rules |= map(select((.outbound == "proxy" and .inbound == [$old.route_inbound]) | not))
+       else . end)
+    | (if $n.route_inbound != "" then
+         .route.rules = ([{inbound:[$n.route_inbound], outbound:"proxy"}] + (.route.rules // []))
+       else . end)'
+  meta_tmp="$(mktemp)"
+  jq -n --slurpfile b "$build" --arg src "$src" --arg rt "$route_tag" --arg at "$(date '+%Y-%m-%d %H:%M:%S %z')" '
+    $b[0] as $b
+    | {source:$src, imported_at:$at, outbounds:($b.nodes - [$b.endpoints[].tag] + $b.helpers + ["proxy", "auto"]),
+       endpoints:[$b.endpoints[].tag], route_inbound:$rt, nodes:($b.nodes | length)}' >"$meta_tmp"
+  install -m 600 "$meta_tmp" "$CLASH_META"
+  rm -f "$meta_tmp" "$newf"
+}
+clash_standalone() {
+  # 生成独立客户端配置：mixed 入站 + 全部节点 + proxy / auto；目标文件已存在时先备份
+  local build="$1" dest="$2" cport="$3" grp tmp bak="" msg
+  grp="$(clash_group_objs "$(jq -c '.nodes' "$build")")"
+  tmp="$(mktemp)"
+  jq --argjson g "$grp" --argjson port "$cport" '
+    {log:{level:"info", timestamp:true},
+     inbounds:[{type:"mixed", tag:"mixed-in", listen:"127.0.0.1", listen_port:$port}],
+     outbounds:($g + .outbounds + [{type:"direct", tag:"direct"}])}
+    + (if (.endpoints | length) > 0 then {endpoints:.endpoints} else {} end)
+    + {route:{rules:[{action:"sniff"}], final:"proxy"}}' "$build" >"$tmp"
+  if ! msg="$("$SB" check -c "$tmp" 2>&1)"; then
+    rm -f "$tmp"
+    printf '%s\n' "$msg" >&2
+    die "生成的客户端配置没有通过 sing-box check，没有写入 $dest"
+  fi
+  if [[ -e "$dest" ]]; then
+    bak="${out}.bak-$(date +%Y%m%d-%H%M%S)"
+    cp -a "$dest" "$bak"
+  fi
+  mkdir -p "$(dirname "$dest")"
+  install -m 600 "$tmp" "$dest"
+  rm -f "$tmp"
+  echo "已写入独立客户端配置：$dest${bak:+（原文件已备份到 $bak）}"
+  echo "本地代理：127.0.0.1:${cport}（HTTP / SOCKS5 混合端口），默认走 proxy → auto（自动选延迟最低的节点）。"
+  echo "运行：$SB run -c $dest"
+}
+cmd_import_clash() {
+  local src="${1:-}" out route_tag lport mode work build items
+  if [[ "$src" == clear || "$src" == remove || "$src" == del ]]; then clash_clear; return; fi
+  if [[ "$src" == status || "$src" == show || "$src" == list ]]; then clash_status; return; fi
+  out="$(optv output out o)"; route_tag="$(optv route route-inbound)"; lport="$(optv listen-port)"
+  if [[ -z "$src" ]]; then
+    (( NONINT )) && die "请给出 Clash 配置文件路径或订阅地址：$(self_cmd) import-clash <文件|URL>"
+    echo "导入 Clash / mihomo 配置：支持完整配置或订阅（YAML），也支持 Base64 / 纯文本分享链接列表。"
+    prompt src "配置文件路径或订阅地址（http/https）" ""
+    src="${src#"${src%%[![:space:]]*}"}"; src="${src%"${src##*[![:space:]]}"}"
+    [[ -n "$src" ]] || die "没有输入文件或地址"
+    if [[ -z "$out" ]]; then
+      echo "导入方式："
+      echo "1) 合并到本机 sing-box 配置（只新增出站和 proxy / auto 分组，入站不动）[默认]"
+      echo "2) 生成独立的客户端配置文件（不改本机配置）"
+      read -r -p "选择 [1-2，默认 1]: " mode || mode=1
+      case "${mode:-1}" in
+        1) ;;
+        2) prompt out "客户端配置保存到" "$DATA/clash-client.json" ;;
+        *) die "无效选项" ;;
+      esac
+    fi
+    if [[ -z "$out" && -z "$route_tag" ]]; then
+      echo "可选：让某个本机入站的流量改走导入的节点（相当于把这个入站变成中转入口）。"
+      echo "现有入站：$(jq -r '[.inbounds[]?.tag] | join(" ")' "$CONF")"
+      prompt route_tag "入站名称（直接回车跳过）" " "
+      route_tag="${route_tag// /}"
+    fi
+  fi
+  if [[ -n "$out" ]]; then
+    [[ "$out" == /* ]] || out="$(pwd)/$out"
+    [[ "$out" != "$CONF" ]] || die "独立客户端配置不能写到本机服务配置 $CONF；要合并请去掉 --output"
+    lport="${lport:-2080}"
+    valid_port "$lport" || die "端口无效：$lport"
+    lport="$((10#$lport))"
+  fi
+  work="$(mktemp -d)"
+  CLASH_WORK="$work"
+  # 临时目录里有订阅内容（含密码），任何方式退出都删除
+  trap 'rm -rf "${CLASH_WORK:-/nonexistent}"' EXIT
+  clash_fetch_source "$src" "$work/src"
+  items="$work/items.json"
+  clash_parse_source "$work/src" >"$items"
+  echo "来源格式：$CLASH_SOURCE_KIND，共 $(jq 'length' "$items") 个节点，正在逐个转换并用 sing-box 校验……"
+  build="$work/build.json"
+  if [[ -n "$out" ]]; then
+    clash_build "$items" "$(printf '%s\n' "${CLASH_RESERVED_TAGS[@]}" | jq -R . | jq -sc .)" "$build"
+  else
+    clash_build "$items" "$(clash_taken_tags)" "$build"
+  fi
+  clash_report "$build"
+  [[ "$(jq '.nodes | length' "$build")" != 0 ]] || die "没有可用的节点，未做任何改动"
+  if [[ -n "$out" ]]; then
+    clash_standalone "$build" "$out" "$lport"
+    rm -rf "$work"
+    return 0
+  fi
+  clash_merge "$build" "${src%%\?*}" "$route_tag"
+  echo
+  echo "已合并到 $CONF：新增 $(jq '.nodes | length' "$build") 个节点出站，以及 selector「proxy」（默认 auto）和 urltest「auto」。原配置已备份到 $BACKUP_DIR/"
+  if [[ -n "$route_tag" ]]; then
+    echo "入站 $route_tag 的流量现在走 proxy（导入的节点）；其他入站仍按原来的路由。"
+  else
+    echo "入站和原有路由没有改动：这些出站目前不会被使用。需要时运行：$(self_cmd) import-clash <来源> --route <入站名称>"
+  fi
+  echo "再次导入会替换上一次导入的全部节点；清除：$(self_cmd) import-clash clear"
+  rm -rf "$work"
+}
+clash_status() {
+  [[ -f "$CLASH_META" ]] || { echo "还没有导入过 Clash 配置。"; return 0; }
+  jq -r '"上次导入：\(.imported_at)\n来源：\(.source)\n节点数：\(.nodes)\(if .route_inbound != "" then "\n走 proxy 的入站：\(.route_inbound)" else "" end)"' "$CLASH_META"
+  echo "节点出站："
+  jq -r '(.outbounds - ["proxy", "auto"]) + .endpoints | .[] | "  - \(.)"' "$CLASH_META"
+}
+clash_clear() {
+  [[ -f "$CLASH_META" ]] || { echo "还没有导入过 Clash 配置，无需清除。"; return 0; }
+  local old
+  old="$(cat "$CLASH_META")"
+  # shellcheck disable=SC2016  # jq 程序，$old 是 jq 变量
+  commit_jq --argjson old "$old" '
+    (($old.outbounds // []) + ($old.endpoints // [])) as $mine
+    | .outbounds = [.outbounds[]? | select(.tag as $t | $mine | index($t) == null)]
+    | (if .endpoints then .endpoints = [.endpoints[] | select(.tag as $t | $mine | index($t) == null)] | (if (.endpoints | length) == 0 then del(.endpoints) else . end) else . end)
+    | (if ($old.route_inbound // "") != "" and (.route.rules | type) == "array" then
+         .route.rules |= map(select((.outbound == "proxy" and .inbound == [$old.route_inbound]) | not))
+         | (if (.route.rules | length) == 0 then del(.route.rules) else . end)
+       else . end)'
+  rm -f "$CLASH_META"
+  echo "已清除上次导入的 Clash 节点（原配置已备份到 $BACKUP_DIR/）。"
+}
 usage() {
   cat <<TXT
 singbox-manager ${SCRIPT_VERSION}
@@ -5775,6 +6480,9 @@ singbox-manager ${SCRIPT_VERSION}
   relay forward    添加端口转发（TCP/UDP → 目标地址:端口）
   relay list       查看中转/转发和分享链接
   relay del [名称] 删除中转/转发
+  import-clash <文件|URL> [--output 文件] [--route 入站名]  导入 Clash / mihomo 配置或订阅（也支持 Base64 分享链接列表），
+                   转成 sing-box 出站 + proxy / auto 分组；默认合并进本机配置（入站不动），--output 生成独立客户端配置
+  import-clash status|clear  查看 / 清除上次导入的节点
   port [名称] [新端口]  修改节点端口（UUID、密钥、密码、指纹都不变；支持 Xray 节点）
   xray [add|check|status|restart|log]  管理 Xray sidecar（首次 add 自动安装官方内核）
   fp [名称] [指纹] 修改节点的 TLS 指纹（可多个，如 chrome,firefox 或 all），每个指纹一条分享链接
@@ -5816,6 +6524,9 @@ singbox-manager ${SCRIPT_VERSION}
   --list <a.com,b.com> / --file <文件>  SNI 扫描的自定义域名列表
   --auto                         SNI 扫描后直接输出最快的域名
   --parallel <1-32>              SNI 扫描并发数（默认 6）
+  --output <文件>                import-clash：生成独立客户端配置文件（不改本机配置）
+  --route <入站名称>             import-clash：让这个本机入站的流量走导入的节点（selector proxy）
+  --listen-port <端口>           import-clash --output：客户端 mixed 入站端口（默认 2080）
 
 示例：
   $(self_cmd) add reality --sni auto --port 443 -y
@@ -5828,6 +6539,9 @@ singbox-manager ${SCRIPT_VERSION}
   $(self_cmd) scan-sni --region JP
   $(self_cmd) scan-sni --category dev --auto
   $(self_cmd) scan-sni --dc
+  $(self_cmd) import-clash /root/clash.yaml
+  $(self_cmd) import-clash 'https://example.com/sub?token=xxx' --route reality-1
+  $(self_cmd) import-clash /root/clash.yaml --output /root/sing-box-client.json
 TXT
 }
 add_single_inbound() {
@@ -5903,8 +6617,9 @@ menu() {
     echo "33) 修改节点名称（自定义别名）"
     echo "34) 多路复用（Multiplex）/ TCP Fast Open 开关（VMess、VLESS 无 Vision、Trojan、Shadowsocks）"
     echo "35) 添加 VLESS + TLS（标准 TCP + TLS，不带 Vision；支持多路复用；非 Xray）"
+    echo "36) 导入 Clash / mihomo 配置或订阅（转换为 sing-box 出站）"
     echo "0) 退出"
-    read -r -p "选择 [0-35]: " choice || exit 0
+    read -r -p "选择 [0-36]: " choice || exit 0
     case "$choice" in
       1) add_single_inbound ;;
       2) add_hy2 ;;
@@ -5941,6 +6656,7 @@ menu() {
       33) cmd_rename ;;
       34) mux_menu ;;
       35) add_vless ;;
+      36) cmd_import_clash ;;
       0) exit 0 ;;
       *) echo "无效选项" ;;
     esac
@@ -6063,6 +6779,9 @@ TXT
     mux|multiplex) prepare_manage; cmd_mux "${2:-menu}" "${3:-}" ;;
     links) need_jq; show_links ;;
     add-all) prepare_manage; add_all_protocols ;;
+    import-clash|clash-import|import)
+      if [[ -n "$(optv output out o)" && "${2:-}" != status && "${2:-}" != clear ]]; then need_jq; need_sb; else prepare_manage; fi
+      cmd_import_clash "${2:-}" ;;
     bbr) case "${2:-apply}" in apply|auto) cmd_bbr_apply ;; tfo|fastopen) cmd_bbr_tfo "${3:-}" ;; status|show) cmd_bbr_status ;; reset|off|remove) cmd_bbr_reset ;; *) usage; exit 2 ;; esac ;;
     storage|disk) cmd_storage ;;
     watchdog) case "${2:-menu}" in menu) watchdog_menu ;; enable|on) cmd_watchdog_enable ;; status|show) cmd_watchdog_status ;; check|run) cmd_watchdog_check "${3:-}" ;; disable|off|remove) cmd_watchdog_disable ;; loop) cmd_watchdog_loop ;; *) usage; exit 2 ;; esac ;;

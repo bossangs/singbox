@@ -1,0 +1,152 @@
+# Clash / mihomo 测试样例（地址和密钥都是测试用的假数据）
+mixed-port: 7890
+mode: rule
+x-common: &tlsbase
+  tls: true
+  skip-cert-verify: true
+  client-fingerprint: chrome
+proxies:
+  - {name: "SS AES", type: ss, server: 198.51.100.1, port: 8388, cipher: aes-128-gcm, password: "pass123", udp: true}
+  - {name: "SS 2022 128", type: ss, server: 198.51.100.2, port: 8389, cipher: 2022-blake3-aes-128-gcm, password: "UuxZ6VrA/tQtZsmsg1jcAQ=="}
+  - {name: "SS 2022 256 UoT", type: ss, server: 198.51.100.3, port: "8390", cipher: 2022-blake3-aes-256-gcm, password: "L841lIB9sYcXPbtFQpsVEl1LApvJicSamvqK55VkRcE=", udp-over-tcp: true, udp-over-tcp-version: 2, tfo: true}
+  - name: "SS obfs http"
+    type: ss
+    server: ss-obfs.example.com
+    port: 8443
+    cipher: chacha20-ietf-poly1305
+    password: "p"
+    plugin: obfs
+    plugin-opts: {mode: http, host: bing.com}
+  - {name: "SS obfs tls", type: ss, server: ss-obfs.example.com, port: 8444, cipher: aes-256-gcm, password: "p", plugin: obfs, plugin-opts: {mode: tls, host: bing.com}}
+  - name: "SS v2ray-plugin"
+    type: ss
+    server: v2p.example.com
+    port: 443
+    cipher: aes-128-gcm
+    password: "p"
+    plugin: v2ray-plugin
+    plugin-opts: {mode: websocket, tls: true, host: v2p.example.com, path: /ws, mux: true}
+  - name: "SS ShadowTLS v3"
+    type: ss
+    server: stls.example.com
+    port: 443
+    cipher: 2022-blake3-aes-128-gcm
+    password: "UuxZ6VrA/tQtZsmsg1jcAQ=="
+    client-fingerprint: chrome
+    plugin: shadow-tls
+    plugin-opts: {host: www.microsoft.com, password: "stlspw", version: 3}
+  - {name: "SS restls (skip)", type: ss, server: 198.51.100.9, port: 443, cipher: aes-128-gcm, password: p, plugin: restls, plugin-opts: {host: www.microsoft.com, password: x, version-hint: tls13}}
+  - {name: "VMess TCP", type: vmess, server: 198.51.100.10, port: 10086, uuid: e7667e55-ccc3-4592-b9ab-dcc4c785d929, alterId: 0, cipher: auto}
+  - name: "VMess WS TLS"
+    type: vmess
+    server: cdn.example.com
+    port: 443
+    uuid: e7667e55-ccc3-4592-b9ab-dcc4c785d929
+    alterId: 0
+    cipher: auto
+    tls: true
+    servername: ws.example.com
+    network: ws
+    ws-opts:
+      path: "/vmws?ed=2048"
+      headers: {Host: ws.example.com}
+  - {name: "VMess gRPC", type: vmess, server: grpc.example.com, port: 443, uuid: e7667e55-ccc3-4592-b9ab-dcc4c785d929, alterId: 0, cipher: chacha20-poly1305, tls: true, network: grpc, grpc-opts: {grpc-service-name: vmgrpc}, packet-encoding: xudp, global-padding: true, authenticated-length: true}
+  - {name: "VMess H2", type: vmess, server: h2.example.com, port: 443, uuid: e7667e55-ccc3-4592-b9ab-dcc4c785d929, alterId: 0, cipher: auto, tls: true, network: h2, h2-opts: {host: [h2.example.com], path: /h2}}
+  - {name: "VMess HTTP obfs", type: vmess, server: 198.51.100.11, port: 80, uuid: e7667e55-ccc3-4592-b9ab-dcc4c785d929, alterId: 0, cipher: auto, network: http, http-opts: {method: GET, path: [/, /video], headers: {Host: [www.bing.com], Connection: [keep-alive]}}}
+  - name: "VLESS Reality Vision"
+    type: vless
+    server: 198.51.100.20
+    port: 443
+    uuid: e7667e55-ccc3-4592-b9ab-dcc4c785d929
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: www.apple.com
+    reality-opts: {public-key: xXvvTf246vQi-cfiJZrH8Autw2QP7OVPELwIuOvTQGg, short-id: 6ba85179e30d4fc2}
+    client-fingerprint: chrome
+  - {name: "VLESS Reality gRPC", type: vless, server: 198.51.100.21, port: 443, uuid: e7667e55-ccc3-4592-b9ab-dcc4c785d929, network: grpc, tls: true, servername: www.apple.com, reality-opts: {public-key: xXvvTf246vQi-cfiJZrH8Autw2QP7OVPELwIuOvTQGg, short-id: ""}, grpc-opts: {grpc-service-name: grpc}}
+  - <<: *tlsbase
+    name: "VLESS TLS WS"
+    type: vless
+    server: vl.example.com
+    port: 443
+    uuid: e7667e55-ccc3-4592-b9ab-dcc4c785d929
+    servername: vl.example.com
+    network: ws
+    ws-opts: {path: /vlws, headers: {Host: vl.example.com}, max-early-data: 2048, early-data-header-name: Sec-WebSocket-Protocol}
+    alpn: [h2, http/1.1]
+  - {name: "VLESS TLS H2", type: vless, server: vl.example.com, port: 8443, uuid: e7667e55-ccc3-4592-b9ab-dcc4c785d929, tls: true, network: h2, h2-opts: {host: [vl.example.com], path: /h2}}
+  - {name: "VLESS HTTPUpgrade", type: vless, server: hu.example.com, port: 443, uuid: e7667e55-ccc3-4592-b9ab-dcc4c785d929, tls: true, network: ws, ws-opts: {path: /hu, headers: {Host: hu.example.com}, v2ray-http-upgrade: true}}
+  - {name: "VLESS XHTTP (skip)", type: vless, server: xh.example.com, port: 443, uuid: e7667e55-ccc3-4592-b9ab-dcc4c785d929, tls: true, network: xhttp, xhttp-opts: {path: /xh}}
+  - {name: "VLESS ECH", type: vless, server: ech.example.com, port: 443, uuid: e7667e55-ccc3-4592-b9ab-dcc4c785d929, tls: true, servername: ech.example.com, ech-opts: {enable: true}}
+  - name: "Trojan TCP"
+    type: trojan
+    server: tj.example.com
+    port: 443
+    password: tjpass
+    sni: tj.example.com
+    skip-cert-verify: false
+    smux: {enabled: true, protocol: h2mux, max-connections: 4, min-streams: 4, padding: true}
+  - {name: "Trojan WS", type: trojan, server: tj.example.com, port: 443, password: tjpass, sni: tj.example.com, network: ws, ws-opts: {path: /tjws, headers: {Host: tj.example.com}}}
+  - {name: "Trojan gRPC", type: trojan, server: tj.example.com, port: 443, password: tjpass, network: grpc, grpc-opts: {grpc-service-name: tjgrpc}, client-fingerprint: firefox, fingerprint: "abcdef"}
+  - name: "Hy2 obfs ports"
+    type: hysteria2
+    server: hy2.example.com
+    port: 443
+    ports: "443,20000-30000"
+    hop-interval: 30
+    password: hy2pass
+    up: "50 Mbps"
+    down: "1 Gbps"
+    obfs: salamander
+    obfs-password: obfspw
+    sni: hy2.example.com
+    skip-cert-verify: true
+    alpn: [h3]
+  - {name: "Hy2 ports only", type: hysteria2, server: hy2.example.com, ports: "30000-40000", password: hy2pass}
+  - {name: "Hysteria v1", type: hysteria, server: hy1.example.com, port: 443, auth-str: hy1auth, up: "30 Mbps", down: 100, protocol: udp, sni: hy1.example.com, alpn: [h3]}
+  - {name: "TUIC v5", type: tuic, server: tuic.example.com, port: 443, uuid: e7667e55-ccc3-4592-b9ab-dcc4c785d929, password: tuicpw, alpn: [h3], congestion-controller: bbr, udp-relay-mode: native, reduce-rtt: true, heartbeat-interval: 10000, sni: tuic.example.com, skip-cert-verify: true}
+  - {name: "TUIC v4 (skip)", type: tuic, server: tuic.example.com, port: 443, token: abc}
+  - {name: "AnyTLS", type: anytls, server: anytls.example.com, port: 443, password: atpw, client-fingerprint: chrome, sni: anytls.example.com, skip-cert-verify: true, idle-session-check-interval: 30, idle-session-timeout: 30, min-idle-session: 0}
+  - name: "WireGuard"
+    type: wireguard
+    server: 198.51.100.40
+    port: 51820
+    ip: 172.16.0.2
+    ipv6: fd01:5ca1:ab1e::2
+    private-key: 4NFPyQIvx5ClKl0NLSCpnUQz7XhnQ3oRcFDqU6XnWmc=
+    public-key: LHJtGEIGinWkOxK6C3khiBHnrAbxWDLOqYmfL8W/90g=
+    pre-shared-key: UuxZ6VrA/tQtZsmsg1jcAQ+UuxZ6VrA/tQtZsmsg1jc=
+    reserved: [1, 2, 3]
+    mtu: 1280
+    udp: true
+  - name: "WireGuard peers"
+    type: wireguard
+    ip: 10.8.0.2/32
+    private-key: GM79bCCg2QK5rTrPfW2QL1cpxKHbGyRhwqwlYUj3Nlg=
+    server: 198.51.100.41
+    port: 51820
+    peers:
+      - {server: 198.51.100.41, port: 51820, public-key: XOyBoqWlVMwUwVSvrm//rsm1g+Lwj7H3hdl1MUFAAzk=, reserved: "AQID", allowed-ips: ["0.0.0.0/0"]}
+  - {name: "Naive", type: naive, server: naive.example.com, port: 443, username: nu, password: np, sni: naive.example.com}
+  - {name: "SOCKS5", type: socks5, server: 198.51.100.50, port: 1080, username: su, password: sp, udp: true}
+  - {name: "SOCKS5 TLS (skip)", type: socks5, server: 198.51.100.51, port: 1080, tls: true}
+  - {name: "HTTP TLS", type: http, server: http.example.com, port: 443, username: hu, password: hp, tls: true, sni: http.example.com, headers: {X-Test: "1"}}
+  - {name: "HTTP plain", type: http, server: 198.51.100.52, port: 8080}
+  - {name: "SSR (skip)", type: ssr, server: 198.51.100.60, port: 443, cipher: aes-128-cfb, password: p, obfs: plain, protocol: origin}
+  - {name: "Snell (skip)", type: snell, server: 198.51.100.61, port: 443, psk: x}
+  - {name: "Bad Reality key (skip)", type: vless, server: 198.51.100.70, port: 443, uuid: e7667e55-ccc3-4592-b9ab-dcc4c785d929, tls: true, reality-opts: {public-key: not-a-key, short-id: ""}}
+  - {name: "Bad cipher (skip)", type: ss, server: 198.51.100.71, port: 443, cipher: foo-cipher, password: p}
+  - {name: "No server (skip)", type: trojan, port: 443, password: p}
+  - "this is not a map"
+  - {name: "HK 01", type: trojan, server: hk1.example.com, port: 443, password: p}
+  - {name: "HK 01", type: trojan, server: hk2.example.com, port: 443, password: p}
+  - {name: "proxy", type: trojan, server: named-proxy.example.com, port: 443, password: p}
+  - {name: "Chained via HK", type: ss, server: 198.51.100.80, port: 8388, cipher: aes-128-gcm, password: p, dialer-proxy: "HK 01"}
+  - {name: "Chained missing", type: ss, server: 198.51.100.81, port: 8388, cipher: aes-128-gcm, password: p, dialer-proxy: "Nope"}
+  - {name: "", type: ss, server: 198.51.100.82, port: 8388, cipher: aes-128-gcm, password: p}
+proxy-groups:
+  - {name: PROXY, type: select, proxies: [SS AES]}
+rules:
+  - MATCH,PROXY
